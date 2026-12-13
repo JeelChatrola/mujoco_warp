@@ -38,6 +38,7 @@ from scenes import scene_path
 
 import mujoco_warp as mjw
 from mujoco_warp._src import io
+from mujoco_warp._src import smooth
 
 # (worlds, contact capacity per world, constraint row capacity per world)
 UPLOAD = {
@@ -47,7 +48,8 @@ UPLOAD = {
   "aloha": (1024, 128, 512),
   "mug": (8192, 64, 256),
 }
-CAMERAS = {"ortho", "persp", "stack", "plane"}
+CAMERAS = {"ortho", "persp", "stack", "plane", "boxes", "walls"}
+SIMULATIONS = ("steps", "stress")
 CASES = {
   "steps": {
     "both": [(16, 1024), (64, 256), (256, 128), (1024, 64), (2048, 32), (4096, 16)],
@@ -57,6 +59,12 @@ CASES = {
     "persp": [(4, 4), (16, 4), (32, 4), (64, 4)],
     "stack": [(256, 4)],
     "plane": [(480, 2), (1080, 1)],
+  },
+  "stress": {
+    "stack": [(32, 4), (1024, 4), (4096, 4)],
+    "boxes": [(8, 4), (64, 4)],
+    "walls": [(4096, 4)],
+    "shared": [(4, 64), (128, 16), (128, 128), (384, 16), (384, 128)],
   },
   "setup": {
     **{name: [(1, dims[0])] for name, dims in UPLOAD.items()},
@@ -136,6 +144,11 @@ def topology(name, n):
       </mujoco>
     """)
   spec = mujoco.MjSpec()
+  if name == "shared":
+    spec.option.gravity[:] = 0
+    spec.option.timestep = 0.0005
+    spec.option.solver = mujoco.mjtSolver.mjSOL_CG
+    spec.option.jacobian = mujoco.mjtJacobian.mjJAC_SPARSE
   body = spec.worldbody.add_body()
   body.add_freejoint()
   body.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.01, 0, 0])
@@ -221,6 +234,11 @@ def capture(fn, model, data, reference, moving, repeats, steps):
     return array
 
   whole_step = fn == mjw.step
+  fields = STATE if whole_step else ("sensordata",)
+  if fn == mjw.com_vel:
+    fields = ("cvel", "cdof_dot")
+  if fn == smooth._rne_cacc_forward:
+    fields = ("cacc",)
   qvel = np.broadcast_to(reference.qvel, (data.nworld, reference.qvel.size)).astype(np.float32).copy()
 
   def reset():
@@ -241,7 +259,7 @@ def capture(fn, model, data, reference, moving, repeats, steps):
     if i in (0, 3, steps - 1):
       if np.any(data.overflow.numpy()):
         raise ValueError("Buffer overflow")
-      for field in STATE if whole_step else ("sensordata",):
+      for field in fields:
         digest(h, f"{i} {field}", getattr(data, field))
   if not whole_step and not moving:
     expected = np.broadcast_to(reference.sensordata, data.sensordata.shape)
@@ -267,6 +285,19 @@ def capture(fn, model, data, reference, moving, repeats, steps):
 
 
 def simulation(name, n, worlds, repeats, steps):
+  if name == "shared":
+    mjm = topology(name, n)
+    mjd = mujoco.MjData(mjm)
+    mjd.qvel[:] = 0.3 * np.sin(0.2 + np.arange(mjm.nv) * 0.1)
+    mujoco.mj_forward(mjm, mjd)
+    model = mjw.put_model(mjm)
+    model.opt.deterministic = True
+    data = mjw.put_data(mjm, mjd, nworld=worlds, nconmax=1, njmax=16)
+    mjw.forward(model, data)
+    for fn in (mjw.com_vel, smooth._rne_cacc_forward, mjw.step):
+      yield fn.__name__, capture(fn, model, data, mjd, True, repeats, steps)
+    return
+
   moving = name in CAMERAS
   xml = camera(n, name) if moving else sensors(n, name)
   mjm = mujoco.MjModel.from_xml_string(xml)
@@ -292,7 +323,7 @@ def main():
   parser.add_argument("--repeats", type=int, default=7)
   parser.add_argument("--steps", type=int, default=12)
   args = parser.parse_args()
-  if args.repeats < 1 or args.steps < 4 or (args.suite == "steps" and not args.device.startswith("cuda")):
+  if args.repeats < 1 or args.steps < 4 or (args.suite in SIMULATIONS and not args.device.startswith("cuda")):
     parser.error("Choose positive repeats, at least four steps, and a CUDA device for graph timings.")
   wp.config.log_level = wp.LOG_WARNING
   wp.init()
@@ -312,7 +343,7 @@ def main():
           continue
         measurements = (
           simulation(name, n, worlds, args.repeats, args.steps)
-          if args.suite == "steps"
+          if args.suite in SIMULATIONS
           else setup(name, n, worlds, args.repeats, Path(tmp))
         )
         for op, result in measurements:

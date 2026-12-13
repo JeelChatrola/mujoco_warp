@@ -92,6 +92,11 @@ def camera(n, kind):
           <geom pos="{-1 + dx / 2} {-1 + dx / 2} .2" size="{dx * 0.37}"/>
         </replicate>
       </replicate>"""
+  if kind == "boxes":
+    objects = objects.replace(f'size="{dx * 0.37}"', f'type="box" size="{dx * 0.37} {dx * 0.37} .02"')
+  if kind == "walls":
+    objects = f"""<replicate count="{n}" offset=".02 0 0">
+          <geom type="box" size=".005 .7 .04"/></replicate>"""
   if kind == "stack":
     objects = f"""<replicate count="{n}" offset="0 0 -.01">
           <geom type="box" size=".9 .9 .04"/></replicate>"""
