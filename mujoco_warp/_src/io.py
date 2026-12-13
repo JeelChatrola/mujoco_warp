@@ -1516,7 +1516,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       if leaf[i]:
         m.body_branches[offset : offset + depth] = path[:depth]
         offset += depth
-  m.branch_stages = _branch_stages(mjm, nchild, m.body_branches.size)
+  m.branch_bodies, m.branch_offsets = _branch_stages(mjm, nchild, m.body_branches.size)
   m.kinematics_lanes = _kinematics_lanes(mjm)
 
   m.mocap_bodyid = np.arange(mjm.nbody)[mjm.body_mocapid >= 0]
@@ -2574,10 +2574,10 @@ def _island_tree_nv(tree_dofnum) -> int:
   return (max(sizes) + 3) // 4 * 4 if sizes else 16
 
 
-def _branch_stages(mjm: mujoco.MjModel, nchild: np.ndarray, visits: int) -> tuple[tuple[wp.array, wp.array], ...]:
+def _branch_stages(mjm: mujoco.MjModel, nchild: np.ndarray, visits: int) -> tuple[tuple[wp.array, ...], tuple[wp.array, ...]]:
   """Split a heavily shared tree at forks, running each chain after its parent."""
   if visits < max(2048, 8 * mjm.nbody):
-    return ()
+    return (), ()
 
   # In depth-first order the nodes of each unbranched chain are contiguous.
   parent = mjm.body_parentid[1:]
@@ -2588,16 +2588,17 @@ def _branch_stages(mjm: mujoco.MjModel, nchild: np.ndarray, visits: int) -> tupl
     depth = level[mjm.body_parentid[begin]] + 1
     if depth > 8:
       # Avoid a long sequence of tiny launches for a skewed tree.
-      return ()
+      return (), ()
     level[begin:end] = depth
 
-  stages = []
+  bodies, starts_by_stage = [], []
   for i in range(1, level.max() + 1):
     body = np.flatnonzero(level == i)
     lengths = (ends - starts)[level[starts] == i]
     offsets = np.concatenate(([0], np.cumsum(lengths)))
-    stages.append((wp.array(body, dtype=int), wp.array(offsets, dtype=int)))
-  return tuple(stages)
+    bodies.append(wp.array(body, dtype=int))
+    starts_by_stage.append(wp.array(offsets, dtype=int))
+  return tuple(bodies), tuple(starts_by_stage)
 
 
 def _kinematics_lanes(mjm: mujoco.MjModel) -> tuple[types.LaneSet, ...]:

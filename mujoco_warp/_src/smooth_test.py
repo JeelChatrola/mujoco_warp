@@ -1430,8 +1430,9 @@ class SmoothTest(parameterized.TestCase):
       </mujoco>
     """
     mjm, _, m, d = test_data.fixture(xml=xml, qvel_noise=0.5, qpos_noise=0.1, nworld=nworld)
-    self.assertLen(m.branch_stages, 3)
-    bodies = np.concatenate([stage[0].numpy() for stage in m.branch_stages])
+    self.assertLen(m.branch_bodies, 3)
+    self.assertLen(m.branch_offsets, 3)
+    bodies = np.concatenate([ids.numpy() for ids in m.branch_bodies])
     np.testing.assert_array_equal(np.sort(bodies), np.arange(1, mjm.nbody))
     self.assertIs(smooth._branch_traversal(m, d, True)[0][0], m.body_branches)
     self.assertIs(smooth._branch_traversal(m, d, False)[0][0], m.body_branches)
@@ -1455,7 +1456,7 @@ class SmoothTest(parameterized.TestCase):
         return [arr.numpy().copy() for arr in (d.xpos, d.xquat, d.xanchor, d.xaxis, d.cvel, d.cdof_dot, d.cacc)]
 
     reference = evaluate(((m.body_branches, m.body_branch_start),))
-    for expected, actual in zip(reference, evaluate(m.branch_stages)):
+    for expected, actual in zip(reference, evaluate(tuple(zip(m.branch_bodies, m.branch_offsets)))):
       np.testing.assert_array_equal(expected, actual)
 
   def test_com_vel(self):
