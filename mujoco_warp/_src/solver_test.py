@@ -728,6 +728,58 @@ class SolverTest(parameterized.TestCase):
 
     np.testing.assert_allclose(result.numpy()[0], expected, rtol=1.0e-6, atol=1.0e-6)
 
+  @parameterized.parameters(1, 2)
+  def test_ordered_state_changes(self, nworld):
+    """The last scan is partial and its row numbers must follow the first scan."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="Newton" jacobian="sparse" cone="pyramidal"/>
+        <worldbody>
+          <geom type="plane" size="4 4 .1"/>
+          <replicate count="5" offset=".5 0 0">
+            <body pos="0 0 .095"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      njmax=97,
+    )
+    m.opt.deterministic = types.DeterminismType.ATOMICS
+    ctx = solver.create_solver_context(m, d)
+    ctx.done.fill_(False)
+    ctx.ls_exhausted.assign(np.arange(nworld, dtype=bool))
+    n = mjd.nefc
+    self.assertGreater(n, 64)
+    self.assertNotEqual(n % 64, 0)
+    rng = np.random.default_rng(122)
+    jar = rng.uniform(-1.0, 1.0, size=ctx.Jaref.shape).astype(np.float32)
+    ctx.Jaref.assign(jar)
+    d.efc.force.fill_(wp.inf)
+    d.efc.state.fill_(types.ConstraintState.SATISFIED.value)
+    ctx.quad_changed_ids.fill_(-1)
+    ctx.quad_changed_count.zero_()
+    ctx.state_changed_count.zero_()
+    solver._update_efc_force(m, d, ctx, track_changes=True)
+    for w in range(nworld):
+      _mj_constraint_update(mjm, mjd, jar[w, :n].astype(np.float64), np.zeros(1))
+      rows = np.flatnonzero(mjd.efc_state == types.ConstraintState.QUADRATIC)
+      np.testing.assert_array_equal(d.efc.state.numpy()[w, :n], mjd.efc_state)
+      np.testing.assert_allclose(d.efc.force.numpy()[w, :n], mjd.efc_force, rtol=1e-5, atol=1e-5)
+      self.assertEqual(ctx.state_changed_count.numpy()[w], len(rows) + w)
+      self.assertEqual(ctx.quad_changed_count.numpy()[w], len(rows))
+      np.testing.assert_array_equal(ctx.quad_changed_ids.numpy()[w, : len(rows)], rows)
+    if nworld == 2:
+      self.assertFalse(np.array_equal(d.efc.state.numpy()[0, :n], d.efc.state.numpy()[1, :n]))
+
+    # Replaying the same input has no new flips. Exhaustion still requests a refresh.
+    ctx.quad_changed_count.zero_()
+    ctx.state_changed_count.zero_()
+    solver._update_efc_force(m, d, ctx, track_changes=True)
+    np.testing.assert_array_equal(ctx.quad_changed_count.numpy(), 0)
+    np.testing.assert_array_equal(ctx.state_changed_count.numpy(), np.arange(nworld))
+
   @parameterized.product(
     cone=tuple(ConeType),
     solver_=tuple(SolverType),

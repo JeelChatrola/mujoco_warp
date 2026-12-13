@@ -2863,7 +2863,7 @@ def _elliptic_row_terms_func(is_discrete: bool):
 
 @functools.lru_cache(maxsize=None)
 def _update_constraint_efc_func(
-  track_changes: bool, cone_rows: bool = False, is_discrete: bool = False, cone_changes: bool = False
+  track_changes: bool, cone_rows: bool = False, is_discrete: bool = False, cone_changes: bool = False, ordered: bool = False
 ):
   TRACK_CHANGES = track_changes
   CONE_CHANGES = cone_changes
@@ -2913,49 +2913,71 @@ def _update_constraint_efc_func(
       if tid == 0 and ctx_ls_exhausted_in[worldid]:
         changed = 1
 
-    for efcid in range(tid, wp.min(nefc_in[worldid], njmax_in), efc_stride):
-      # Read old state before overwriting
-      if wp.static(TRACK_CHANGES):
-        old_state = efc_state_out[worldid, efcid]
+    nrow = wp.min(nefc_in[worldid], njmax_in)
+    end = nrow
+    count = int(0)
+    if wp.static(ordered and TRACK_CHANGES):
+      # Round up so every lane participates in the prefix scan, even in the tail.
+      end = ((nrow + efc_stride - 1) // efc_stride) * efc_stride
+    for efcid in range(tid, end, efc_stride):
+      flip = int(0)
+      if efcid < nrow:
+        # Read old state before overwriting
+        if wp.static(TRACK_CHANGES):
+          old_state = efc_state_out[worldid, efcid]
 
-      is_equality = efcid < ne
-      new_state = wp.static(ROW)(
-        opt_impratio_invsqrt,
-        contact_friction_in,
-        contact_dim_in,
-        contact_efc_address_in,
-        efc_type_in,
-        efc_id_in,
-        efc_D_in,
-        efc_frictionloss_in,
-        worldid,
-        efcid,
-        is_equality,
-        (not is_equality) and (efcid < ne + nf),
-        ctx_Jaref_in,
-        efc_force_out,
-        efc_state_out,
-        ctx_cone_coef_out,
-        ctx_cone_weight_out,
-        ctx_cone_base_out,
-      )
+        is_equality = efcid < ne
+        new_state = wp.static(ROW)(
+          opt_impratio_invsqrt,
+          contact_friction_in,
+          contact_dim_in,
+          contact_efc_address_in,
+          efc_type_in,
+          efc_id_in,
+          efc_D_in,
+          efc_frictionloss_in,
+          worldid,
+          efcid,
+          is_equality,
+          (not is_equality) and (efcid < ne + nf),
+          ctx_Jaref_in,
+          efc_force_out,
+          efc_state_out,
+          ctx_cone_coef_out,
+          ctx_cone_weight_out,
+          ctx_cone_base_out,
+        )
 
-      if wp.static(TRACK_CHANGES):
-        if (old_state == types.ConstraintState.QUADRATIC.value) != (new_state == types.ConstraintState.QUADRATIC.value):
-          # the calling kernel's module options decide determinism
-          changeid = wp.atomic_add(quad_changed_count_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-          quad_changed_ids_out[worldid, changeid] = efcid
-        # LINEARNEG <-> LINEARPOS friction transitions change the force without
-        # changing the quadratic flag (or H); the fast path must still see them.
-        if old_state != new_state:
-          changed += 1
-        elif wp.static(CONE_CHANGES):
-          # the curvature of a contact in the cone's middle zone changes with every iterate
-          if new_state == types.ConstraintState.CONE.value:
+        if wp.static(TRACK_CHANGES):
+          if (old_state == types.ConstraintState.QUADRATIC.value) != (new_state == types.ConstraintState.QUADRATIC.value):
+            if wp.static(ordered):
+              flip = 1
+            else:
+              # Only unordered launches reserve positions with atomics.
+              changeid = wp.atomic_add(quad_changed_count_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+              quad_changed_ids_out[worldid, changeid] = efcid
+          # LINEARNEG <-> LINEARPOS friction transitions change the force without
+          # changing the quadratic flag (or H); the fast path must still see them.
+          if old_state != new_state:
             changed += 1
+          elif wp.static(CONE_CHANGES):
+            # the curvature of a contact in the cone's middle zone changes with every iterate
+            if new_state == types.ConstraintState.CONE.value:
+              changed += 1
+      if wp.static(ordered and TRACK_CHANGES):
+        prefix = wp.tile_scan_inclusive(wp.tile(flip))
+        index = wp.untile(prefix)
+        if flip != 0:
+          quad_changed_ids_out[worldid, count + index - 1] = efcid
+        count += prefix[wp.block_dim() - 1]
 
     if wp.static(TRACK_CHANGES):
-      if changed:
+      if wp.static(ordered):
+        total = wp.tile_sum(wp.tile(changed))[0]
+        if tid == 0:
+          state_changed_count_out[worldid] = total
+          quad_changed_count_out[worldid] = count
+      elif changed:
         wp.atomic_add(state_changed_count_out, worldid, changed)  # kernel_analyzer: ignore[atomic]
 
   return update_constraint_efc_fn
@@ -2972,10 +2994,7 @@ def _update_constraint_efc(
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    # a deterministic launch gives each thread one row (see _update_efc_force): one atomic per row
-    # for the quadratic change list, one for the state change count
-    module_options["deterministic_max_records"] = 2
-  update_constraint_efc_fn = _update_constraint_efc_func(track_changes, cone_rows, is_discrete, cone_changes)
+  update_constraint_efc_fn = _update_constraint_efc_func(track_changes, cone_rows, is_discrete, cone_changes, deterministic)
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -3835,10 +3854,14 @@ def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | Invers
     track_changes, cone_rows, m.opt.integrator == types.IntegratorType.DISCRETE, cone_changes, det_atomics
   )
   sparse = m.is_sparse
-  efc_stride = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel) if sparse and not det_atomics else d.njmax
+  if det_atomics and track_changes:
+    efc_stride = 64 if d.qacc.device.is_cuda else 1
+  else:
+    efc_stride = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel) if sparse else d.njmax
   wp.launch(
     kernel,
     dim=(d.nworld, efc_stride),
+    block_dim=efc_stride if det_atomics and track_changes else 0,
     inputs=[
       m.opt.impratio_invsqrt,
       d.ne,
