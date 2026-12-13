@@ -19,6 +19,8 @@ from typing import Optional, Tuple
 import warp as wp
 
 from mujoco_warp._src import math
+from mujoco_warp._src.binned import bin_add
+from mujoco_warp._src.binned import bin_value
 from mujoco_warp._src.block_cholesky import ctz64
 from mujoco_warp._src.collision_primitive_core import tri_weights
 from mujoco_warp._src.math import motion_cross
@@ -1088,9 +1090,7 @@ def _apply_ft_masked(
   end = first + body_subtreenum[first]
   subtree_com = subtree_com_in[worldid, body_rootid[first]]
   cdof = cdof_in[worldid, dofid]
-  total = float(0.0)
-  if flg_add:
-    total = qfrc_out[worldid, dofid]
+  total = wp.vec4l()
 
   # Each dof has one writer. Visit only nonzero wrenches, in depth-first body order.
   for word in range(first >> 5, (end + 31) >> 5):
@@ -1106,9 +1106,12 @@ def _apply_ft_masked(
       force = wp.spatial_top(ft)
       offset = xipos_in[worldid, bodyid] - subtree_com
       torque = wp.spatial_bottom(ft) + wp.cross(offset, force)
-      total += wp.dot(wp.spatial_bottom(cdof), force) + wp.dot(wp.spatial_top(cdof), torque)
+      total = bin_add(total, wp.dot(wp.spatial_bottom(cdof), force) + wp.dot(wp.spatial_top(cdof), torque))
 
-  qfrc_out[worldid, dofid] = total
+  value = bin_value(total)
+  if flg_add:
+    value += qfrc_out[worldid, dofid]
+  qfrc_out[worldid, dofid] = value
 
 
 @wp.kernel(module="unique", enable_backward=False)

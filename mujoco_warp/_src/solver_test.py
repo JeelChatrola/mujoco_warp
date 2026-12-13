@@ -3319,16 +3319,17 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(active[4], 1)
     self.assertTrue(np.all(np.isfinite(res[4])))
 
-  @parameterized.parameters(1, 2)
-  def test_ordered_sparse_hessian(self, nworld):
+  @parameterized.product(nworld=(1, 2), count=(3, 9, 24))
+  def test_ordered_sparse_hessian(self, nworld, count):
     """Full and signed incremental updates have overlapping rows wider than one warp's triangle."""
+    # Exercise one tile, multiple tiles and the large-system fallback.
     mjm, mjd, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
         <option solver="Newton" jacobian="sparse" cone="pyramidal"/>
         <worldbody>
           <geom type="plane" size="5 5 .1"/>
-          <replicate count="3" offset=".195 0 0">
+          <replicate count="{count}" offset=".195 0 0">
             <body pos="0 0 .095">
               <freejoint/>
               <geom type="box" size=".1 .1 .1" mass="1"/>
@@ -3338,7 +3339,7 @@ class SolverTest(parameterized.TestCase):
       </mujoco>
       """,
       nworld=nworld,
-      njmax=128,
+      njmax=40 * count,
     )
     m.opt.deterministic = types.DeterminismType.ATOMICS
     ctx = solver.create_solver_context(m, d)
@@ -3779,6 +3780,10 @@ class SolverTest(parameterized.TestCase):
         <option solver="{algorithm}" jacobian="sparse" cone="pyramidal"/>
         <worldbody>
           <geom type="plane" size="2 2 .1"/>
+          <!-- Start the active chain just before the 256-column tile boundary. -->
+          <replicate count="42" offset=".01 0 0">
+            <body pos="0 0 1"><freejoint/><geom size=".001" contype="0" conaffinity="0"/></body>
+          </replicate>
           <body pos="0 0 .055">
             <joint type="slide" frictionloss="1"/>
             <geom size=".01" contype="0" conaffinity="0"/>
