@@ -901,6 +901,44 @@ class SensorTest(parameterized.TestCase):
     _assert_eq(sensordata, mjd.sensordata, "sensordata")
     self.assertTrue(sensordata.any())  # check that sensordata is not empty
 
+  @parameterized.product(nworld=(1, 2), limit=(5, 64), sorted_output=(False, True))
+  def test_ordered_contact_sensor_slots(self, nworld, limit, sorted_output):
+    """Keep the first matching contacts, then reduce only the retained list."""
+    geoms = "".join(f'<geom size=".04" pos="{i * 0.1} 0 {0.01 - i * 0.0001}"/>' for i in range(37))
+    reduction = 'reduce="mindist"' if sorted_output else ""
+    _, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body name="strip" pos="0 0 .02"><freejoint/>{geoms}</body>
+        </worldbody>
+        <sensor><contact body1="strip" num="9" data="found pos normal" {reduction}/></sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=48,
+      njmax=160,
+    )
+    self.assertEqual(mjd.ncon, 37)
+    m.opt.deterministic = True
+    m.opt.contact_sensor_maxmatch = limit
+    m.opt.warn_overflow = 0
+    count = min(mjd.ncon, limit)
+    expected = np.zeros((9, 7))
+    indices = np.argsort(mjd.contact.dist[:count]) if sorted_output else np.arange(count)
+    for i, cid in enumerate(indices[:9]):
+      expected[i, 0] = mjd.ncon
+      expected[i, 1:4] = mjd.contact.pos[cid]
+      expected[i, 4:7] = -mjd.contact.frame[cid, :3]
+    for _ in range(3):
+      d.sensordata.fill_(wp.inf)
+      mjw.sensor_pos(m, d)
+      _assert_eq(d.sensordata.numpy(), np.tile(expected.ravel(), (nworld, 1)), "ordered contact matches")
+      np.testing.assert_array_equal(
+        d.overflow.numpy() & int(OverflowType.CONTACT_MATCH), int(OverflowType.CONTACT_MATCH) if limit < mjd.ncon else 0
+      )
+
   @parameterized.product(nworld=(1, 2), num=(1, 3), maxmatch=(2, 64))
   def test_contact_sensor_counts_and_overflow(self, nworld, num, maxmatch):
     """Limit stored IDs without changing FOUND, overflow reporting or padding."""
