@@ -692,6 +692,7 @@ def _sap_broadphase(
     pair_margin: wp.array2d[float],
     pair_gap: wp.array2d[float],
     nxn_pairid_dense: wp.array[wp.vec2i],
+    nxn_pairid_adr: wp.array[int],
     nxn_contact_mask: wp.array[wp.uint8],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
@@ -756,7 +757,7 @@ def _sap_broadphase(
         idx = upper_tri_index(ngeom, geom2, geom1)
       else:
         idx = upper_tri_index(ngeom, geom1, geom2)
-      pairid = lookup_pairid(nxn_pairid_dense, nxn_contact_mask, idx)
+      pairid = lookup_pairid(nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, idx)
       if wp.static(check_sensor_collision):
         if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
           pairid = wp.vec2i(pairid[0], -1)
@@ -1015,6 +1016,7 @@ def sap_broadphase(
       m.pair_margin,
       m.pair_gap,
       m.nxn_pairid_dense,
+      m.nxn_pairid_adr,
       m.nxn_contact_mask,
       d.geom_xpos,
       d.geom_xquat,

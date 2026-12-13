@@ -1414,51 +1414,55 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   body_isdofancestor[:, : mjm.nv] = _body_isdofancestor(mjm)
   m.body_isdofancestor = body_isdofancestor
 
-  # With no explicit pairs or collision probes, a single bit records contact eligibility.
+  # Count expanded requests before choosing ID storage. A body-to-body sensor
+  # can cover the Cartesian product of two groups of geoms.
   sensor_collision_adr = np.nonzero(is_collision_sensor)[0]
-  packed = mjm.ngeom >= 256 and mjm.npair == 0 and not sensor_collision_adr.size
+  sensor_ranges = []
+  requests = mjm.npair
+  for sensorid in sensor_collision_adr:
+    left = _sensor_geom_range(mjm, mjm.sensor_objtype[sensorid], mjm.sensor_objid[sensorid])
+    right = _sensor_geom_range(mjm, mjm.sensor_reftype[sensorid], mjm.sensor_refid[sensorid])
+    sensor_ranges.append((left, right))
+    requests += len(left) * len(right)
+
+  # Cap the worst case at half the full table, even if each request needs a separate page.
+  paged = mjm.ngeom >= 512 and 0 < requests <= (mjm.ngeom * (mjm.ngeom - 1) // 2) // 512
+  packed = paged or (mjm.ngeom >= 256 and not requests)
   contact = _contact_pairs(mjm, packed)
-  if not packed:
+  if packed:
+    collision_ids = {}
+  else:
     nxn_pairid_collision = np.full(len(contact), -1, dtype=np.int32)
   m.nsensorcollision = 0
   sensor_collision_start_adr = []
-  for i in range(sensor_collision_adr.size):
-    sensorid = sensor_collision_adr[i]
-    objtype = mjm.sensor_objtype[sensorid]
-    objid = mjm.sensor_objid[sensorid]
-    reftype = mjm.sensor_reftype[sensorid]
-    refid = mjm.sensor_refid[sensorid]
-
-    # get lists of geoms to collide
-    if objtype == types.ObjType.BODY:
-      n1 = mjm.body_geomnum[objid]
-      id1 = mjm.body_geomadr[objid]
-    else:
-      n1 = 1
-      id1 = objid
-    if reftype == types.ObjType.BODY:
-      n2 = mjm.body_geomnum[refid]
-      id2 = mjm.body_geomadr[refid]
-    else:
-      n2 = 1
-      id2 = refid
-
-    # collide all pairs
-    for geom1id in range(id1, id1 + n1):
-      for geom2id in range(id2, id2 + n2):
+  for left, right in sensor_ranges:
+    for geom1id in left:
+      for geom2id in right:
         pairid = math.upper_tri_index_host(mjm.ngeom, min(geom1id, geom2id), max(geom1id, geom2id))
 
-        # Reuse the pair table for duplicate and reversed sensor requests.
-        if nxn_pairid_collision[pairid] < 0:
-          nxn_pairid_collision[pairid] = m.nsensorcollision
-          m.nsensorcollision += 1
-        sensor_collision_start_adr.append(nxn_pairid_collision[pairid])
+        # Reuse IDs for duplicate and reversed sensor requests.
+        if packed:
+          sensor_collision_start_adr.append(collision_ids.setdefault(pairid, len(collision_ids)))
+        else:
+          if nxn_pairid_collision[pairid] < 0:
+            nxn_pairid_collision[pairid] = m.nsensorcollision
+            m.nsensorcollision += 1
+          sensor_collision_start_adr.append(nxn_pairid_collision[pairid])
 
   m.sensor_collision_start_adr = np.array(sensor_collision_start_adr, dtype=np.int32)
+  m.nxn_pairid_adr = np.empty(0, dtype=np.int32)
   if packed:
+    m.nsensorcollision = len(collision_ids)
     nxn_include = contact
-    m.nxn_contact_mask = np.packbits(contact, bitorder="little")
-    m.nxn_pairid_dense = np.empty((0, 2), dtype=np.int32)
+    if paged:
+      keys, values, m.nxn_pairid_adr, m.nxn_pairid_dense = _pair_pages(mjm, contact, collision_ids)
+      if np.any(values[:, 0] == -2):
+        # Sensor-only pairs participate in broadphase, but never in the constraint Jacobian.
+        nxn_include = contact.copy()
+        nxn_include[keys] = True
+    else:
+      m.nxn_pairid_dense = np.empty((0, 2), dtype=np.int32)
+    m.nxn_contact_mask = np.packbits(nxn_include, bitorder="little")
   else:
     nxn_include = (contact > -2) | (nxn_pairid_collision >= 0)
     m.nxn_contact_mask = np.empty(0, dtype=np.uint8)
@@ -1480,12 +1484,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   if deferred:
     m.nxn_geom_list = np.empty((0, 2), dtype=np.int32)
     m.nxn_pairid_list = np.empty((0, 2), dtype=np.int32)
-    m.nxn_rowadr, m.geom_pair_type_count = _nxn_mask_stats(mjm, contact)
+    m.nxn_rowadr, m.geom_pair_type_count = _nxn_mask_stats(mjm, nxn_include)
     m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, contact)
   else:
     m.nxn_rowadr = np.empty(0, dtype=np.int32)
     m.nxn_geom_list = _geom_pairs(mjm.ngeom, nxn_include)
     m.nxn_pairid_list = np.full((npair, 2), -1, dtype=np.int32) if packed else m.nxn_pairid_dense[nxn_include]
+    if paged:
+      m.nxn_pairid_list[np.searchsorted(np.flatnonzero(nxn_include), keys)] = values
     m.geom_pair_type_count = _geom_pair_type_count(mjm, m.nxn_geom_list)
     m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (m.nxn_geom_list, m.nxn_pairid_list[:, 0]))
 
@@ -2363,6 +2369,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "njnt_limited_slide_hinge": len(m.jnt_limited_slide_hinge_adr),
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_pairid_dense": len(m.nxn_pairid_dense),
+      "nnxn_pairid_adr": len(m.nxn_pairid_adr),
       "nnxn_contact_mask": len(m.nxn_contact_mask),
       "nnxn_rowadr": len(m.nxn_rowadr),
       "nnxn_geom_pair_filtered": len(m.nxn_geom_list),
@@ -3157,6 +3164,40 @@ def _geom_pairs(n: int, include: np.ndarray | None = None) -> np.ndarray:
     offset = end
     start += len(row)
   return pairs
+
+
+def _sensor_geom_range(mjm: mujoco.MjModel, objtype: int, objid: int) -> range:
+  if objtype == types.ObjType.BODY:
+    start = int(mjm.body_geomadr[objid])
+    return range(start, start + int(mjm.body_geomnum[objid]))
+  return range(int(objid), int(objid) + 1)
+
+
+def _pair_pages(
+  mjm: mujoco.MjModel, contact: np.ndarray, collision_ids: dict[int, int]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """Store 256 IDs only for pages with explicit contact or collision sensor overrides."""
+  explicit = {}
+  for i in range(mjm.npair):
+    g1, g2 = int(mjm.pair_geom1[i]), int(mjm.pair_geom2[i])
+    idx = math.upper_tri_index_host(mjm.ngeom, min(g1, g2), max(g1, g2))
+    contact[idx] = True
+    explicit[idx] = i
+
+  keys = np.fromiter(explicit.keys() | collision_ids.keys(), dtype=np.int32)
+  pages = np.unique(keys >> 8)
+  adr = np.full((len(contact) + 255) // 256, -1, dtype=np.int32)
+  adr[pages] = np.arange(len(pages), dtype=np.int32) * 256
+  ids = np.full((len(pages) * 256, 2), -1, dtype=np.int32)
+  # Preserve ordinary eligibility, including filtered neighbours on a populated page.
+  indices = ((pages[:, None] << 8) + np.arange(256, dtype=np.int32)).ravel()
+  ids[:, 0] = np.take(contact, indices, mode="clip")
+  ids[:, 0] -= 2
+  for idx, pairid in explicit.items():
+    ids[adr[idx >> 8] + (idx & 255), 0] = pairid
+  for idx, sensorid in collision_ids.items():
+    ids[adr[idx >> 8] + (idx & 255), 1] = sensorid
+  return keys, ids[adr[keys >> 8] + (keys & 255)], adr, ids
 
 
 def _nxn_pairid_contact(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray]:
