@@ -799,6 +799,38 @@ class SensorTest(parameterized.TestCase):
     _assert_eq(sensordata, mjd.sensordata, "sensordata")
     self.assertTrue(sensordata.any())  # check that sensordata is not empty
 
+  @parameterized.product(nworld=(1, 2), num=(1, 3), maxmatch=(2, 64))
+  def test_contact_sensor_counts_and_overflow(self, nworld, num, maxmatch):
+    """Limit stored IDs without changing FOUND, overflow reporting or padding."""
+    _, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .09">
+            <freejoint/><geom type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+        <sensor><contact data="found" num="{num}"/></sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertEqual(mjd.ncon, 4)
+    m.opt.contact_sensor_maxmatch = maxmatch
+    m.opt.warn_overflow = 0
+    d.sensordata.fill_(42.0)
+    mjw.sensor_pos(m, d)
+    expected = np.zeros((nworld, num))
+    expected[:, : min(num, maxmatch)] = 4
+    np.testing.assert_array_equal(d.sensordata.numpy(), expected)
+    np.testing.assert_array_equal(
+      d.overflow.numpy() & int(OverflowType.CONTACT_MATCH), int(OverflowType.CONTACT_MATCH) if maxmatch < 4 else 0
+    )
+    d.nacon.zero_()
+    mjw.sensor_pos(m, d)
+    np.testing.assert_array_equal(d.sensordata.numpy(), 0)
+
   @parameterized.parameters(1, 2)
   def test_contact_sensor_sorted_directions(self, nworld):
     """Keep opposite contact directions attached to their sorted IDs."""
