@@ -25,6 +25,7 @@ from mujoco_warp._src.collision_convex import convex_narrowphase
 from mujoco_warp._src.collision_convex import prepare_convex_context
 from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import create_collision_context
+from mujoco_warp._src.collision_core import lookup_pairid
 from mujoco_warp._src.collision_core import sap_binary_search
 from mujoco_warp._src.collision_core import sap_range
 from mujoco_warp._src.collision_core import speculative_enabled
@@ -690,7 +691,8 @@ def _sap_broadphase(
     geom_gap: wp.array2d[float],
     pair_margin: wp.array2d[float],
     pair_gap: wp.array2d[float],
-    nxn_pairid: wp.array[wp.vec2i],
+    nxn_pairid_dense: wp.array[wp.vec2i],
+    nxn_contact_mask: wp.array[wp.uint8],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -754,7 +756,7 @@ def _sap_broadphase(
         idx = upper_tri_index(ngeom, geom2, geom1)
       else:
         idx = upper_tri_index(ngeom, geom1, geom2)
-      pairid = nxn_pairid[idx]
+      pairid = lookup_pairid(nxn_pairid_dense, nxn_contact_mask, idx)
       if wp.static(check_sensor_collision):
         if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
           pairid = wp.vec2i(pairid[0], -1)
@@ -1012,7 +1014,8 @@ def sap_broadphase(
       m.geom_gap,
       m.pair_margin,
       m.pair_gap,
-      m.nxn_pairid,
+      m.nxn_pairid_dense,
+      m.nxn_contact_mask,
       d.geom_xpos,
       d.geom_xquat,
       d.body_awake,
@@ -1063,8 +1066,8 @@ def _nxn_broadphase(
     geom_gap: wp.array2d[float],
     pair_margin: wp.array2d[float],
     pair_gap: wp.array2d[float],
-    nxn_geom_pair: wp.array[wp.vec2i],
-    nxn_pairid: wp.array[wp.vec2i],
+    nxn_geom_pair_filtered: wp.array[wp.vec2i],
+    nxn_pairid_filtered: wp.array[wp.vec2i],
     nxn_geom_pair_body: wp.array[wp.vec2i],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
@@ -1100,14 +1103,14 @@ def _nxn_broadphase(
       ):
         return
 
-    pairid = nxn_pairid[elementid]
+    pairid = nxn_pairid_filtered[elementid]
     if wp.static(check_sensor_collision):
       if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
         if pairid[0] < -1:
           return
         pairid = wp.vec2i(pairid[0], -1)
 
-    geom = nxn_geom_pair[elementid]
+    geom = nxn_geom_pair_filtered[elementid]
     geom1 = geom[0]
     geom2 = geom[1]
 
@@ -1191,8 +1194,8 @@ def _nxn_broadphase_awake(
     geom_gap: wp.array2d[float],
     pair_margin: wp.array2d[float],
     pair_gap: wp.array2d[float],
-    nxn_geom_pair: wp.array[wp.vec2i],
-    nxn_pairid: wp.array[wp.vec2i],
+    nxn_geom_pair_filtered: wp.array[wp.vec2i],
+    nxn_pairid_filtered: wp.array[wp.vec2i],
     nxn_treepair_adr: wp.array[int],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
@@ -1232,13 +1235,13 @@ def _nxn_broadphase_awake(
           hi = mid - 1
       tp = nxn_awake_tp_id_in[worldid, lo]
       elementid = nxn_treepair_adr[tp] + (idx - nxn_awake_tp_prefix_in[worldid, lo])
-      pairid = nxn_pairid[elementid]
+      pairid = nxn_pairid_filtered[elementid]
       if wp.static(check_sensor_collision):
         if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
           if pairid[0] < -1:
             continue
           pairid = wp.vec2i(pairid[0], -1)
-      geom = nxn_geom_pair[elementid]
+      geom = nxn_geom_pair_filtered[elementid]
       geom1 = geom[0]
       geom2 = geom[1]
       type1 = geom_type[geom1]

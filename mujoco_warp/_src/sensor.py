@@ -1186,7 +1186,7 @@ def _sensor_pos(
   sensor_refid: wp.array[int],
   sensor_dim: wp.array[int],
   sensor_cutoff: wp.array[float],
-  nxn_pairid: wp.array[wp.vec2i],
+  nxn_pairid_dense: wp.array[wp.vec2i],
   sensor_pos_adr: wp.array[int],
   # Data in:
   time_in: wp.array[float],
@@ -1338,7 +1338,7 @@ def _sensor_pos(
           pairid = math.upper_tri_index(ngeom, geomid1, geomid2)
         else:
           pairid = math.upper_tri_index(ngeom, geomid2, geomid1)
-        collisionid = nxn_pairid[pairid][1]
+        collisionid = nxn_pairid_dense[pairid][1]
         packed = sensor_collision_in[worldid, collisionid]
         if packed != ~wp.uint64(0):
           conid = int(wp.uint32(packed))
@@ -1426,7 +1426,7 @@ def _sensor_pos(
 def _sensor_collision(
   # Model:
   ngeom: int,
-  nxn_pairid: wp.array[wp.vec2i],
+  nxn_pairid_dense: wp.array[wp.vec2i],
   # Data in:
   contact_dist_in: wp.array[float],
   contact_geom_in: wp.array[wp.vec2i],
@@ -1450,7 +1450,7 @@ def _sensor_collision(
   else:
     pairid = math.upper_tri_index(ngeom, geom[1], geom[0])
 
-  collisionid = nxn_pairid[pairid][1]
+  collisionid = nxn_pairid_dense[pairid][1]
 
   # Pack ordered float32 distance bits above unique contact index for exact min reduction.
   worldid = contact_worldid_in[conid]
@@ -1631,7 +1631,7 @@ def _compute_sensor_pos(
         dim=d.naconmax,
         inputs=[
           m.ngeom,
-          m.nxn_pairid,
+          m.nxn_pairid_dense,
           d.contact.dist,
           d.contact.geom,
           d.contact.worldid,
@@ -1673,7 +1673,7 @@ def _compute_sensor_pos(
       m.sensor_refid,
       m.sensor_dim,
       m.sensor_cutoff,
-      m.nxn_pairid,
+      m.nxn_pairid_dense,
       m.sensor_pos_adr,
       d.time,
       d.energy,

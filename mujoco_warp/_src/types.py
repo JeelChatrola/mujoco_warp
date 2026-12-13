@@ -1884,12 +1884,10 @@ class Model:
     jnt_limited_slide_hinge_adr: limited/slide/hinge jntadr
     jnt_limited_ball_adr: limited/ball jntadr
     dof_subtree: half-open interval of bodies moved by each DOF (nv, 2)
-    nxn_geom_pair: collision pair geom ids [-2, ngeom-1]
     nxn_geom_pair_filtered: valid collision pair geom ids
                             [-1, ngeom - 1]
-    nxn_pairid: contact pair id, -1 if not predefined,
-                  -2 if skipped
-                collision id, else -1
+    nxn_pairid_dense: contact and collision sensor IDs, empty for packed eligibility masks
+    nxn_contact_mask: one eligibility bit per geom pair, empty for dense IDs
     nxn_pairid_filtered: active subset of nxn_pairid
     nxn_geom_pair_body: representative body pair per filtered geom pair for sleep culling
     nxn_treepair_body: representative body pair per sleep tree-pair group
@@ -2559,9 +2557,9 @@ class Model:
   jnt_limited_slide_hinge_adr: array("njnt_limited_slide_hinge", int)
   jnt_limited_ball_adr: array("njnt_limited_ball", int)
   dof_subtree: array("nv", wp.vec2i)
-  nxn_geom_pair: array("nnxn_geom_pair", wp.vec2i)
   nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
-  nxn_pairid: array("nnxn_geom_pair", wp.vec2i)
+  nxn_pairid_dense: array("nnxn_pairid_dense", wp.vec2i)
+  nxn_contact_mask: array("nnxn_contact_mask", wp.uint8)
   nxn_pairid_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_geom_pair_body: array("nnxn_geom_pair_body", wp.vec2i)
   nxn_treepair_body: array("nnxn_treepair", wp.vec2i)
@@ -2708,6 +2706,26 @@ class Model:
   flex_rodedge_jnt: array("nflexrodedge", int)
   flex_elem_rodedge: array("nflexelem", wp.vec2i)
   flex_vert_rodelem: array("nflexvert", int)
+
+  @cached_property
+  def nxn_geom_pair(self) -> wp.array:
+    """Materialize the full upper triangle only for callers requesting it."""
+    from mujoco_warp._src import io
+
+    return wp.array(io._geom_pairs(self.ngeom), dtype=wp.vec2i, device=self.nxn_geom_pair_filtered.device)
+
+  @cached_property
+  def nxn_pairid(self) -> wp.array:
+    """Return contact and sensor IDs in upper-triangle order, decoding packed bits on demand."""
+    if not self.nxn_contact_mask.size:
+      return self.nxn_pairid_dense
+
+    from mujoco_warp._src import collision_core
+
+    device = self.nxn_contact_mask.device
+    result = wp.empty(self.ngeom * (self.ngeom - 1) // 2, dtype=wp.vec2i, device=device)
+    wp.launch(collision_core._expand_pairids, dim=result.size, inputs=[self.nxn_contact_mask], outputs=[result], device=device)
+    return result
 
   @cached_property
   def body_isdofancestor(self) -> wp.array:

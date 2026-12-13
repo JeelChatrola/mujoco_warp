@@ -25,6 +25,7 @@ from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import allocate_multiccd_scratch
 from mujoco_warp._src.collision_core import contact_margin
 from mujoco_warp._src.collision_core import contact_material_params
+from mujoco_warp._src.collision_core import lookup_pairid
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import multiccd_scratch_dims
 from mujoco_warp._src.collision_core import set_mesh_poly
@@ -435,7 +436,8 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
     mesh_hulledge_id: wp.array[wp.vec4i],
     pair_margin: wp.array2d[float],
     bvh_next: wp.array[int],
-    nxn_pairid: wp.array[wp.vec2i],
+    nxn_pairid_dense: wp.array[wp.vec2i],
+    nxn_contact_mask: wp.array[wp.uint8],
     mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
@@ -483,9 +485,9 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
 
       # Filter out non-colliding pairs via L1-cached Model lookup before per-world pose loads
       if g1 < g3:
-        pid = nxn_pairid[upper_tri_index(ngeom, g1, g3)][0]
+        pid = lookup_pairid(nxn_pairid_dense, nxn_contact_mask, upper_tri_index(ngeom, g1, g3))[0]
       else:
-        pid = nxn_pairid[upper_tri_index(ngeom, g3, g1)][0]
+        pid = lookup_pairid(nxn_pairid_dense, nxn_contact_mask, upper_tri_index(ngeom, g3, g1))[0]
       if pid < -1:
         continue
 
@@ -849,7 +851,8 @@ def _speculative_narrowphase(
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
     bvh_next: wp.array[int],
-    nxn_pairid: wp.array[wp.vec2i],
+    nxn_pairid_dense: wp.array[wp.vec2i],
+    nxn_contact_mask: wp.array[wp.uint8],
     mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
@@ -1255,7 +1258,8 @@ def _speculative_narrowphase(
             mesh_hulledge_id,
             pair_margin,
             bvh_next,
-            nxn_pairid,
+            nxn_pairid_dense,
+            nxn_contact_mask,
             mesh_graphvert,
             geom_xpos_in,
             geom_xquat_in,
@@ -1519,7 +1523,8 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.pair_adhesion,
       m.pair_friction,
       m.bvh_next,
-      m.nxn_pairid,
+      m.nxn_pairid_dense,
+      m.nxn_contact_mask,
       m.mesh_graphvert,
       d.geom_xpos,
       d.geom_xquat,
