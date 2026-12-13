@@ -2684,6 +2684,14 @@ class SmoothTest(parameterized.TestCase):
       wp.capture_launch(capture.graph)
       self.assertEqual(x.numpy().tobytes(), actual.tobytes())
 
+    # Change modes on the same model. Neither path expands the old per-entry tables.
+    m.opt.deterministic = False
+    x.assign(rhs)
+    mjw.solve_m(m, d, x, x)
+    np.testing.assert_allclose(x.numpy(), expected, rtol=1e-5, atol=1e-5)
+    self.assertNotIn("_qLD_update_tables", vars(m))
+    self.assertNotIn("qLD_fused_pairs", vars(m))
+
   @parameterized.product(nworld=(1, 2), mode=("separate", "combined", "deterministic", "all_sparse", "wide"))
   def test_sparse_factor_sleep(self, nworld, mode):
     def chain(n):

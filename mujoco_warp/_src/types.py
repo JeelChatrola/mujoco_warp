@@ -99,7 +99,8 @@ class BlockDim:
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
     kinematics_lanes: most kinematics lanes of a block that holds several groups (smooth)
-    solve_LD_sparse_fused: solve LD sparse fused block dimension (smooth)
+    solve_LD_sparse_fused: sparse scatter block dimension (smooth)
+    solve_LD_sparse_gather: deterministic sparse gather block dimension (smooth)
     spatial_geom_tendon: spatial tendon geom wrapping block dimension (smooth)
     spatial_tendon_wrap: spatial tendon wrap assembly block dimension (smooth)
     update_gradient_cholesky: update gradient Cholesky block dimension (solver)
@@ -149,6 +150,7 @@ class BlockDim:
   factor_LD_sparse_fused: int = 64
   kinematics_lanes: int = 64
   solve_LD_sparse_fused: int = 128
+  solve_LD_sparse_gather: int = 128
   # smooth -- spatial tendons
   spatial_geom_tendon: int = 32
   spatial_tendon_wrap: int = 32
@@ -1981,12 +1983,9 @@ class Model:
     taxel_sensorid: address for tactile sensors
     dof_subtreenum: subtree size including the dof itself   (nv,)
     qLD_fused_level_adr: offsets of each sparse tree's level pointers
-    qLD_fused_pair_adr: offsets of factor entries grouped by tree and depth
-    qLD_fused_pairs: factor entries as (dof, row offset)
+    qLD_fused_row_adr: offsets of factor rows grouped by tree and depth
+    qLD_fused_rows: (dof, CSR start) grouped by tree and depth
     M_tiles: scalar and tiled block-factorization groups
-    qLD_updates: sparse factor updates grouped by tree level
-    qLD_all_updates: tuple of all levels concatenated
-    qLD_level_offsets: tuple of start offsets for each level
     M_dense_adr: dense CSR address lookup for small Newton systems, empty for large systems
     M_hinit_i: row index of each CSR M entry; for densifying M into the dense Newton H (nC,)
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
@@ -2655,12 +2654,9 @@ class Model:
   taxel_sensorid: array("nsensortaxel", int)
   dof_subtreenum: array("nv", int)
   qLD_fused_level_adr: array("nqLD_fused_level_adr", int)
-  qLD_fused_pair_adr: array("nqLD_fused_pair_adr", int)
-  qLD_fused_pairs: array("nqLD_fused_pairs", wp.vec2i)
+  qLD_fused_row_adr: array("nqLD_fused_row_adr", int)
+  qLD_fused_rows: array("nqLD_fused_rows", wp.vec2i)
   M_tiles: tuple[TileSet, ...]
-  qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
-  qLD_all_updates: array("nqLD_all_updates", wp.vec3i)
-  qLD_level_offsets: array("nqLD_level_offsets", int)
   M_dense_adr: array("nMlookup", "nMlookup", int)
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
@@ -2802,6 +2798,59 @@ class Model:
     if self.nv:
       wp.launch(support._ancestor_mask, dim=(self.nbody, self.nv), inputs=[self.dof_subtree], outputs=[result], device=device)
     return result
+
+  @cached_property
+  def qLD_fused_pair_adr(self) -> wp.array:
+    """Expand the legacy per-level entry offsets on first access."""
+    rows = self.qLD_fused_rows.numpy().reshape(-1, 2)[:, 0]
+    offsets = np.cumsum(np.r_[0, self.M_rownnz.numpy()[rows]], dtype=np.int32)
+    return wp.array(offsets[self.qLD_fused_row_adr.numpy()], dtype=int, device=self.M_rownnz.device)
+
+  @cached_property
+  def qLD_fused_pairs(self) -> wp.array:
+    """Materialize the legacy (DOF, local column) table only on request."""
+    rows = self.qLD_fused_rows.numpy().reshape(-1, 2)[:, 0]
+    widths = self.M_rownnz.numpy()[rows]
+    starts = np.cumsum(widths, dtype=np.int32) - widths
+    entry = np.arange(widths.sum(), dtype=np.int32) - np.repeat(starts, widths)
+    pairs = np.column_stack((np.repeat(rows, widths), entry))
+    return wp.array(pairs, dtype=wp.vec2i, device=self.M_rownnz.device)
+
+  @cached_property
+  def _qLD_update_tables(self) -> tuple[wp.array, wp.array, tuple[wp.array, ...]]:
+    """Expand sparse factor updates in the original parent-walk order for inspection."""
+    device = self.M_rownnz.device
+    rows = self.M_hinit_i.numpy()
+    cols = self.M_colind.numpy()
+    sparse = self.qLD_block_adr.numpy() == Q_LD_BLOCK_SPARSE
+    addr = np.flatnonzero(sparse[rows] & (rows != cols)).astype(np.int32)
+    if addr.size:
+      depth = self.M_rownnz.numpy()[cols[addr]] - 1
+      addr = addr[np.argsort(depth, kind="stable")]
+      counts = np.bincount(depth)
+      offsets = np.cumsum(np.r_[0, counts[counts > 0]], dtype=np.int32)
+      updates = np.column_stack((cols[addr], rows[addr], addr))
+    else:
+      offsets = np.array([0], dtype=np.int32)
+      updates = np.zeros((1, 3), dtype=np.int32)
+    table = wp.array(updates, dtype=wp.vec3i, device=device)
+    levels = tuple(table[int(lo) : int(hi)] for lo, hi in zip(offsets[:-1], offsets[1:], strict=True))
+    return table, wp.array(offsets, dtype=int, device=device), levels
+
+  @property
+  def qLD_all_updates(self) -> wp.array:
+    """Sparse factor updates grouped by depth."""
+    return self._qLD_update_tables[0]
+
+  @property
+  def qLD_level_offsets(self) -> wp.array:
+    """Offsets in the expanded sparse factor update table."""
+    return self._qLD_update_tables[1]
+
+  @property
+  def qLD_updates(self) -> tuple[wp.array, ...]:
+    """Per-level views of the expanded sparse factor update table."""
+    return self._qLD_update_tables[2]
 
   @cached_property
   def M_elemid(self) -> wp.array:
