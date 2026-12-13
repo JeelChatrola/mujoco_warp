@@ -1552,22 +1552,24 @@ class SmoothTest(parameterized.TestCase):
     )
     _assert_eq(wp_actuator_moment, actuator_moment, "actuator_moment")
 
-  @parameterized.product(nworld=[1, 2], distance=[0.18, 0.21])
-  def test_adhesion_sparse_moments(self, nworld, distance):
+  @parameterized.product(nworld=[1, 2], distance=[0.18, 0.21], padding=[1, 9, 22, 44])
+  def test_adhesion_sparse_moments(self, nworld, distance, padding):
     """A contact contributes to both bodies and to every actuator on the same body."""
+    # Vary the width across the serial path, both scan sizes, and a partially filled last tile.
     mjm, _, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
         <option cone="elliptic" jacobian="sparse"/>
         <worldbody>
-          <body name="left"><freejoint/><geom size=".1" gap=".03"/></body>
-          <replicate count="22" offset="0 0 1">
+          <body name="left"><freejoint name="left_free"/><geom size=".1" gap=".03"/></body>
+          <replicate count="{padding}" offset="0 0 1">
             <body pos="0 0 1"><freejoint/><geom size=".1" contype="0" conaffinity="0"/></body>
           </replicate>
           <body name="right" pos=".18 0 0"><freejoint/><geom size=".1"/></body>
         </worldbody>
         <actuator>
           <adhesion body="right" ctrlrange="0 1"/>
+          <motor joint="left_free" gear="1 2 3 4 5 6"/>
           <adhesion body="left" ctrlrange="0 1"/>
           <adhesion body="right" ctrlrange="0 1"/>
         </actuator>
@@ -1594,7 +1596,8 @@ class SmoothTest(parameterized.TestCase):
       ref = mujoco.MjData(mjm)
       ref.qpos[:] = qpos[w]
       mujoco.mj_forward(mjm, ref)
-      np.testing.assert_array_equal(ref.moment_rownnz, 2 if w == 0 else 0)
+      np.testing.assert_array_equal(ref.moment_rownnz[[0, 2, 3]], 2 if w == 0 else 0)
+      self.assertEqual(ref.moment_rownnz[1], 6)  # the joint motor must survive the body accumulation
       np.testing.assert_array_equal(rownnz[w], ref.moment_rownnz)
       for a, count in enumerate(rownnz[w]):
         actual = slice(rowadr[w, a], rowadr[w, a] + count)

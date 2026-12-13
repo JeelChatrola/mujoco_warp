@@ -60,6 +60,9 @@ wp.set_module_options({"enable_backward": False})
 WORLD_SUM_CHUNK = 512
 WORLD_SUM_BLOCK = 128
 
+# A single thread can compact a short body transmission row without a block-wide scan.
+BODY_MOMENT_SERIAL = 64
+
 
 @wp.func
 def _tree_asleep(
@@ -4091,20 +4094,6 @@ def _transmission(deterministic: bool = False):
   return kernel
 
 
-@wp.kernel
-def _transmission_body_moment_zero(
-  # Model:
-  actuator_trntype_body_adr: wp.array[int],
-  # Data in:
-  moment_rowadr_in: wp.array2d[int],
-  # Data out:
-  actuator_moment_out: wp.array2d[float],
-):
-  worldid, trnbodyid, dofid = wp.tid()
-  actid = actuator_trntype_body_adr[trnbodyid]
-  actuator_moment_out[worldid, moment_rowadr_in[worldid, actid] + dofid] = 0.0
-
-
 @cache_kernel
 def _transmission_body_moment(
   nmaxpyramid: int,
@@ -4296,7 +4285,14 @@ def _transmission_body_moment_scale(
   # Pack nonzeros in column order, as in mj_transmission. The scan reads a full tile before
   # writing, and the destination never extends beyond that tile, so the row can be packed in place.
   nnz = int(0)
-  if ncon > 0:
+  if ncon > 0 and nv <= BODY_MOMENT_SERIAL:
+    for dofid in range(nv):
+      value = actuator_moment_out[worldid, rowadr + dofid]
+      if value != 0.0:
+        moment_colind_out[worldid, rowadr + nnz] = dofid
+        actuator_moment_out[worldid, rowadr + nnz] = value / -float(ncon)
+        nnz += 1
+  elif ncon > 0:
     for offset in range(0, nv, lanes):
       dofid = offset + lane
       value = float(0.0)
@@ -4322,6 +4318,10 @@ def transmission(m: Model, d: Data):
   """
   # TODO(team): investigate pre-computing moment_rownnz, moment_rowadr, moment_colind
   moment_nnz = wp.zeros((d.nworld,), dtype=int)
+  if m.nacttrnbody:
+    # Body rows accumulate contributions from all their contacts. Clear the moment
+    # buffer before other transmissions populate their rows.
+    d.actuator_moment.zero_()
 
   wp.launch(
     _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
@@ -4360,14 +4360,6 @@ def transmission(m: Model, d: Data):
   )
 
   if m.nacttrnbody:
-    # Clear the dense accumulation rows in parallel across DOFs.
-    wp.launch(
-      _transmission_body_moment_zero,
-      dim=(d.nworld, m.nacttrnbody, m.nv),
-      inputs=[m.actuator_trntype_body_adr, d.moment_rowadr],
-      outputs=[d.actuator_moment],
-    )
-
     ncon = wp.zeros((d.nworld, m.nacttrnbody), dtype=int)
 
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
@@ -4415,13 +4407,14 @@ def transmission(m: Model, d: Data):
       outputs=[d.actuator_moment, ncon],
     )
 
-    # Scale the moments and compact the rows for velocity and force evaluation.
-    wp.launch_tiled(
+    # One thread per short row or one block per wide row.
+    block_dim = 64 if m.nv <= 256 else 128
+    wp.launch(
       _transmission_body_moment_scale,
-      dim=(d.nworld, m.nacttrnbody),
+      dim=(d.nworld, m.nacttrnbody, 1 if m.nv <= BODY_MOMENT_SERIAL else block_dim),
       inputs=[m.nv, m.actuator_trntype_body_adr, d.moment_rowadr, ncon],
       outputs=[d.moment_rownnz, d.moment_colind, d.actuator_moment],
-      block_dim=128,
+      block_dim=block_dim,
     )
 
 
