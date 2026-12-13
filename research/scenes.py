@@ -44,6 +44,7 @@ CASES = {
   "mug-depth": Case(16, 12, 64, 256),
   "terrain-depth": Case(16, 12, 32, 128),
   "aloha-depth": Case(16, 12, 128, 512),
+  "adhesion": Case(4096, 64, 8, 32),
   "humanoid": Case(4096, 64, 24, 64),
   "mug": Case(16, 64, 64, 256),
   "aloha": Case(16, 64, 128, 512),
@@ -141,6 +142,8 @@ def scene_path(name, output):
   """Return the stock scene or materialize a generated scene for both benchmark tools."""
   if name in ("humanoid", "read-single", "read-humanoid"):
     return HUMANOIDS / "humanoid.xml"
+  if name == "adhesion":
+    return DATA / "actuation/adhesion.xml"
   if name == "read-trio":
     return HUMANOIDS / "three_humanoids.xml"
   if name in ("aloha", "mug"):
