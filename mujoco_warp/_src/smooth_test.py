@@ -3224,6 +3224,55 @@ class SmoothTest(parameterized.TestCase):
       self.assertFalse(np.allclose(M[0], M[1]))
       self.assertFalse(np.allclose(qfrc_bias[0], qfrc_bias[1]))
 
+  @parameterized.parameters((False, 3), (True, 10), (True, 11), (True, 87), (True, 173), (True, 1366))
+  def test_tendon_wrap_offsets(self, mixed, repeats):
+    """Check site-only layouts and per-world offsets across block boundaries."""
+    tendons = """
+      <spatial><pulley divisor="2"/><site site="a"/><site site="b"/></spatial>
+    """
+    if mixed:
+      tendons += """
+        <fixed><joint joint="j" coef="1"/></fixed>
+        <spatial><site site="a"/><geom geom="sphere"/><site site="b"/></spatial>
+      """
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom name="sphere" size=".3"/>
+          <site name="a" pos="-.6 .1 0"/>
+          <body>
+            <joint name="j" type="slide" axis="0 1 0"/>
+            <geom size=".05"/>
+            <site name="b" pos=".6 .1 0"/>
+          </body>
+        </worldbody>
+        <tendon>{tendons * repeats}</tendon>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    qpos = d.qpos.numpy()
+    qpos[1, 0] = 0.8
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+    d.ten_wrapadr.fill_(-1)
+    d.ten_wrapnum.fill_(-1)
+    d.wrap_obj.fill_(-1)
+    d.wrap_xpos.fill_(wp.inf)
+    mjw.tendon(m, d)
+    for world in range(2):
+      ref = mujoco.MjData(mjm)
+      ref.qpos[:] = qpos[world]
+      mujoco.mj_kinematics(mjm, ref)
+      mujoco.mj_comPos(mjm, ref)
+      mujoco.mj_tendon(mjm, ref)
+      for name in ("ten_wrapadr", "ten_wrapnum", "wrap_obj", "wrap_xpos"):
+        _assert_eq(getattr(d, name).numpy()[world], getattr(ref, name), name)
+    if mixed:
+      self.assertFalse(np.array_equal(d.ten_wrapadr.numpy()[0], d.ten_wrapadr.numpy()[1]))
+
   @parameterized.parameters(1, 2)
   def test_spatial_tendon_wrap_parallel(self, nworld):
     """Tests parallel spatial tendon wrap path across mixed tendon types and worlds."""
