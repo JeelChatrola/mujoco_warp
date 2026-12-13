@@ -1572,6 +1572,46 @@ class IOTest(parameterized.TestCase):
     """)
     mjwarp.put_model(mjm)
 
+  def test_put_data_mixed_mass_blocks(self):
+    """Pack compact, triangular, branched, zero and sparse blocks in the same model."""
+    length = types.M_BLOCK_DENSE_MAX + 1
+    chain = '<body pos="0 0 .2"><joint/><geom size=".05"/>' * length + "</body>" * length
+    mjm = mujoco.MjModel.from_xml_string(
+      f"""
+      <mujoco>
+        <default><geom contype="0" conaffinity="0"/></default>
+        <worldbody>
+          <body><freejoint/><geom size=".1"/></body>
+          <replicate count="3" offset="1 0 0">
+            <body>
+              <freejoint/><geom size=".1"/>
+              <body pos="0 .2 0"><joint/><geom size=".1" pos=".1 0 0"/></body>
+              <body pos="0 -.2 0"><joint/><geom size=".1" pos="-.1 0 0"/></body>
+            </body>
+            <body><joint/><geom size=".1"/><body pos=".2 0 0"><joint/><geom size=".1"/></body></body>
+          </replicate>
+          {chain}
+        </worldbody>
+      </mujoco>
+      """
+    )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    layout = io.m_block_layout(mjm)
+    start = layout["gather_tiles"][8][1]
+    mjd.M[mjm.M_rowadr[start] : mjm.M_rowadr[start + 8]] = 0
+    full = np.empty((mjm.nv, mjm.nv))
+    mujoco.mju_sym2dense(full, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+    expected = np.zeros(layout["total"] + mjm.nC, dtype=np.float32)
+    for start, size in zip(mjm.tree_dofadr, mjm.tree_dofnum):
+      offset = layout["dof_adr"][start]
+      block = full[start : start + size, start : start + size]
+      if offset >= 0 and block.any():
+        expected[offset : offset + size * size] = np.linalg.cholesky(block).T.ravel()
+    expected[layout["total"] :] = mjd.qLD
+    d = mjwarp.put_data(mjm, mjd, nworld=2)
+    np.testing.assert_array_equal(d.qLD.numpy(), np.stack([expected, expected]))
+
   def test_put_data_qLD(self):
     mjm = mujoco.MjModel.from_xml_string("""
     <mujoco>
