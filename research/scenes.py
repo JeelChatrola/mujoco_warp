@@ -16,6 +16,7 @@
 """Build inputs for the fork comparison using only the assets in this checkout."""
 
 from dataclasses import dataclass
+from dataclasses import replace
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -52,6 +53,12 @@ CASES = {
   "read-humanoid": Case(8192, 1, 24, 64, True),
   "read-trio": Case(4096, 1, 100, 192, True),
 }
+
+
+def get_case(name, steps=None):
+  """Override rollout length without changing single-call readback measurements."""
+  case = CASES[name]
+  return case if case.readback or steps is None else replace(case, steps=steps)
 
 
 def _adhesion(count, gripper):

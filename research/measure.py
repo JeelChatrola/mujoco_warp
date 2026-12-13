@@ -29,6 +29,7 @@ import mujoco
 import numpy as np
 import warp as wp
 from scenes import CASES
+from scenes import get_case
 from scenes import scene_path
 
 import mujoco_warp as mjw
@@ -131,6 +132,7 @@ def main():
   parser.add_argument("out", type=Path)
   parser.add_argument("samples", type=int)
   parser.add_argument("cases", nargs="+", choices=CASES)
+  parser.add_argument("--steps", type=int)
   args = parser.parse_args()
   if Path(mjw.__file__).resolve().parent != args.source.resolve() / "mujoco_warp":
     raise RuntimeError(f"Wrong source tree loaded from {mjw.__file__}")
@@ -143,7 +145,7 @@ def main():
   meta = dict(device=wp.get_device().name, warp=wp.__version__, mujoco=mujoco.__version__)
   (args.out / "device.json").write_text(json.dumps(meta))
   for name in args.cases:
-    case = CASES[name]
+    case = get_case(name, args.steps)
     path = scene_path(name, args.out.parent)
     model = mujoco.MjModel.from_xml_path(str(path))
     data = mujoco.MjData(model)

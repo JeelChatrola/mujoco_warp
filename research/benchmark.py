@@ -28,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 from scenes import CASES
+from scenes import get_case
 from scenes import scene_path
 
 BASE = "666d4a34c67f603151f2251c5525e5a21c4f65e7"
@@ -58,12 +59,11 @@ def _diff(a, b):
   return count, errors
 
 
-def _official(source, out, names):
+def _official(source, out, cases):
   """Run the repository's own benchmark tool with the same capacities and no control noise."""
   env = dict(os.environ, PYTHONPATH=str(source))
   stats = {}
-  for name in names:
-    case = CASES[name]
+  for name, case in cases.items():
     if case.readback:
       continue
     cmd = [
@@ -86,15 +86,15 @@ def _official(source, out, names):
   return stats
 
 
-def _summarize(out, name):
+def _summarize(out, name, case):
   paths = [out / tag for tag in ORDER]
   results = [json.loads((path / f"{name}.json").read_text()) for path in paths]
   states = [path / f"{name}.npz" for path in paths]
   count, diff = _diff(states[0], states[1])
-  if CASES[name].readback and diff:
+  if case.readback and diff:
     raise RuntimeError(f"Readback mismatch in {name}: {diff}")
   record = {
-    "case": asdict(CASES[name]),
+    "case": asdict(case),
     "fields_checked": count,
     "max_abs_error": diff,
     "base_repeat_error": _diff(states[0], states[3])[1],
@@ -120,12 +120,16 @@ def main():
   parser.add_argument("output", type=Path, help="directory for timings, generated scenes and output arrays")
   parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
   parser.add_argument("--samples", type=int, default=5, help="samples per pass, two passes per revision")
+  parser.add_argument("--steps", type=int, help="override the number of simulation steps in every sample")
   parser.add_argument("--official", action="store_true", help="also measure simulation with mjwarp-testspeed")
   parser.add_argument("--verify", action="store_true", help="also compare rays, deterministic rollouts and convex hulls")
   parser.add_argument("--verify-only", action="store_true", help="run the extra checks without timing")
   args = parser.parse_args()
   if args.samples < 1:
     parser.error("samples must be positive")
+  if args.steps is not None and args.steps < 1:
+    parser.error("steps must be positive")
+  cases = {name: get_case(name, args.steps) for name in args.cases}
   out = args.output.resolve()
   out.mkdir(parents=True, exist_ok=True)
   revision = subprocess.check_output(["git", "rev-parse", "HEAD:mujoco_warp"], text=True).strip()
@@ -145,12 +149,14 @@ def main():
       source = roots[tag[:-1]]
       env = dict(os.environ, PYTHONPATH=str(source))
       cmd = [sys.executable, "research/measure.py", str(source), str(out / tag), str(args.samples), *args.cases]
+      if args.steps is not None:
+        cmd.extend(("--steps", str(args.steps)))
       subprocess.run(cmd, env=env, check=True)
     device = json.loads((out / "base1/device.json").read_text())
-    results = {name: _summarize(out, name) for name in args.cases}
+    results = {name: _summarize(out, name, case) for name, case in cases.items()}
     report = dict(base_commit=BASE, patch_package_tree=revision, dirty=dirty, environment=device, cases=results)
     if args.official:
-      report["testspeed"] = {label: _official(src, out, args.cases) for label, src in roots.items()}
+      report["testspeed"] = {label: _official(src, out, cases) for label, src in roots.items()}
     (out / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(out / "results.json")
 
