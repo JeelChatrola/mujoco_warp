@@ -47,7 +47,6 @@ UPLOAD = {
   "aloha": (1024, 128, 512),
   "mug": (8192, 64, 256),
 }
-PROBES = {"touch", "contact", "both"}
 CAMERAS = {"ortho", "persp", "stack", "plane"}
 CASES = {
   "steps": {
@@ -65,6 +64,10 @@ CASES = {
     "pairs": [(n, 1) for n in (1, 16, 64, 160)],
     "blocks": [(n, 1) for n in (1, 128, 512, 1024)],
     "model": [(n, 1) for n in (16, 512, 1024)],
+  },
+  "topology": {
+    "pile": [(n, 1) for n in (128, 720, 1024, 2048, 4096)],
+    "branches": [(n, 1) for n in (4, 128, 384)],
   },
   "large": {"blocks": [(2048, 1), (4096, 1)], "model": [(2048, 1), (4096, 1)]},
 }
@@ -120,8 +123,43 @@ def allocate(fn, verify, repeats):
   return {**timing(samples), "peak_host_bytes": peak, "live_pool_bytes": live, "check": verify(result)}
 
 
+def topology(name, n):
+  """All pairs eligible, or many branches sharing a deep trunk."""
+  if name == "pile":
+    return mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option solver="CG" jacobian="sparse"/>
+        <size memory="128M"/>
+        <worldbody>
+          <replicate count="{n}" offset=".021 0 0"><body><freejoint/><geom size=".01"/></body></replicate>
+        </worldbody>
+      </mujoco>
+    """)
+  spec = mujoco.MjSpec()
+  body = spec.worldbody.add_body()
+  body.add_freejoint()
+  body.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.01, 0, 0])
+  for _ in range(n - 1):
+    body = body.add_body(pos=[0.01, 0, 0])
+  for _ in range({4: 4, 128: 1024, 384: 2048}[n]):
+    body.add_body(pos=[0.01, 0, 0])
+  return spec.compile()
+
+
 def setup(name, n, worlds, repeats, temp):
-  if name in UPLOAD:
+  if name in ("pile", "branches"):
+    model = topology(name, n)
+
+    def check(m):
+      if name == "pile":
+        assert sum(m.geom_pair_type_count) == n * (n - 1) // 2
+        assert m.max_efc_J_rownnz == 12
+      return snapshot(
+        m, ("body_branches", "body_branch_start", "nxn_geom_pair_filtered", "nxn_pairid_filtered", "nxn_geom_pair_body")
+      )
+
+    yield "put_model", allocate(lambda: mjw.put_model(model), check, repeats)
+  elif name in UPLOAD:
     model = mujoco.MjModel.from_xml_path(str(scene_path(name.removesuffix("-small"), temp)))
     _, contacts, rows = UPLOAD[name]
     kw = dict(nworld=worlds, nconmax=contacts, njmax=rows)
