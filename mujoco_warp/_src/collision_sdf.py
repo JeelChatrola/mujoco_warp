@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import inspect
 from typing import Tuple
 
 import warp as wp
@@ -685,7 +686,13 @@ def gradient_step(
   return dist, x
 
 
-@wp.func
+# Keep the large mesh traversal out of the caller's transform calculations. Inlining can
+# change rounding enough to alter the computed contact depth near a mesh edge.
+# Older Warp releases do not expose an inlining hint.
+_DESCENT_OPTIONS = {"inline": False} if "inline" in inspect.signature(wp.func).parameters else {}
+
+
+@wp.func(**_DESCENT_OPTIONS)
 def gradient_descent(
   # In:
   type1: int,
