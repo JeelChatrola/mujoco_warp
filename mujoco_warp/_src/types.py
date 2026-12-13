@@ -3307,7 +3307,6 @@ class SolverContext:
   # inside wp.capture_while where memory cannot be allocated (None otherwise)
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
-  solve_ld_scratch: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
   tree_blk_val: Optional[wp.array] = None
   tree_blk_active: Optional[wp.array] = None

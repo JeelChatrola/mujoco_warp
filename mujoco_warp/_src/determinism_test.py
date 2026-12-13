@@ -292,7 +292,7 @@ _TREE_CASES = (
   dict(
     testcase_name="dense_blocks",
     overrides={"opt.jacobian": "DENSE"},
-    covers=("smooth._solve_LD_sparse_level",),
+    covers=(),
     sparse_blocks=True,
   ),
 )
@@ -419,7 +419,7 @@ class DeterminismTest(parameterized.TestCase):
         for arg in _RECORDS_ONLY_ARGS[name]:
           self.assertEqual(args.get(arg, 0), 0, f"{name} is called with {arg} != 0 on the default path")
 
-  def _check_scene(self, mjm, m, d, covers, replay=False, extra=None, rc=None, perturb=True, tol=1e-3):
+  def _check_scene(self, mjm, m, d, covers, replay=False, extra=None, rc=None, perturb=True, tol=1e-3, sparse_blocks=False):
     """Compares ATOMICS with NONE and checks that ATOMICS is bitwise reproducible.
 
     Returns the arrays after the first ATOMICS run.
@@ -446,8 +446,9 @@ class DeterminismTest(parameterized.TestCase):
     with _record_launches() as launches:
       none = run(DeterminismType.NONE)
     self.assertEqual([name for name, mode, _ in launches if mode == _RUN_TO_RUN], [])
-    if "smooth._solve_LD_sparse_level" in covers:
-      self.assertIn("smooth._solve_LD_sparse_fused", {name for name, _, nonzero in launches if nonzero})
+    sparse_solve = any(name == "smooth._solve_LD_sparse_fused" and nonzero for name, _, nonzero in launches)
+    if sparse_blocks:
+      self.assertTrue(sparse_solve)
     self._assert_default_path_keys()
 
     with _record_launches() as launches:
@@ -455,6 +456,8 @@ class DeterminismTest(parameterized.TestCase):
     for name, mode, _ in launches:
       self.assertEqual(mode == _RUN_TO_RUN, name in _DET_FACTORIES, name)
     self.assertNotIn("smooth._solve_LD_sparse_fused", {name for name, _, _ in launches})
+    if sparse_solve:
+      self.assertIn("smooth._solve_LD_sparse_gather", {name for name, _, nonzero in launches if nonzero})
     launched = {name for name, mode, nonzero in launches if mode == _RUN_TO_RUN and nonzero}
     self.assertEqual(set(covers) - launched, set(), "factories not exercised")
 
@@ -587,7 +590,7 @@ class DeterminismTest(parameterized.TestCase):
       set_const.set_const(m, d)
       mjw.inverse(m, d)
 
-    ref = self._check_scene(mjm, m, d, covers, extra=extra)
+    ref = self._check_scene(mjm, m, d, covers, extra=extra, sparse_blocks=sparse_blocks)
 
     # actuator moment rows are in actuator order with ascending columns
     rownnz, rowadr, colind = ref["d.moment_rownnz"], ref["d.moment_rowadr"], ref["d.moment_colind"]
