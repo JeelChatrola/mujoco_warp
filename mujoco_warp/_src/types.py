@@ -1965,7 +1965,6 @@ class Model:
     qLD_all_updates: tuple of all levels concatenated
     qLD_level_offsets: tuple of start offsets for each level
     M_dense_adr: dense CSR address lookup for small Newton systems, empty for large systems
-    M_elemid: full (row, col) to CSR address lookup, materialized on first access for large models
     M_hinit_i: row index of each CSR M entry; for densifying M into the dense Newton H (nC,)
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
                     sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
@@ -2681,7 +2680,10 @@ class Model:
 
   @cached_property
   def M_elemid(self) -> wp.array:
-    """Return the full (nv, nv) CSR address table, with -1 for structurally absent entries."""
+    """Return the full (nv, nv) CSR address table, with -1 for structurally absent entries.
+
+    Large models only allocate this table on first access.
+    """
     if self.M_dense_adr.shape[0] == self.nv:
       return self.M_dense_adr
 
