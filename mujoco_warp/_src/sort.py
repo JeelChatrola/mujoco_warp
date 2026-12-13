@@ -46,6 +46,9 @@ _CHUNK = 4
 # The nonzero offsets of all worlds come from one scan while its running total fits an int.
 _SCAN_MAX = 2**31
 
+# Target bytes of temporary storage for sparse values and column indices, across all worlds.
+_SPARSE_COPY_BYTES = 64 << 20
+
 
 @wp.struct
 class _ContactKeys:
@@ -904,42 +907,65 @@ def _sparse_move(
   nnz_in: wp.array[int],
   colind_in: wp.array2d[int],
   J_in: wp.array2d[float],
+  first_world: int,
+  lanes: int,
   restore: bool,
   # Out:
   colind_out: wp.array2d[int],
   J_out: wp.array2d[float],
 ):
-  """Pack the nonzeros of the sorted rows into a copy, or restore the packed copy.
-
-  One thread per few packed elements rather than per row: neighbouring threads then read and write
-  neighbouring memory, and no thread walks a whole row.
-  """
-  worldid, chunk = wp.tid()
-  first = _CHUNK * chunk
-  last = wp.min(first + _CHUNK, _sparse_nnz(offsets_in, nnz_in, worldid))
-  if first >= last:
-    return
-  # Last row that starts at or before the first element: the row that holds it, since the empty
-  # rows that share an offset precede it.
+  """Move a sorted sparse row to scratch or restore it, leaving unmoved entries untouched."""
+  local, row, lane = wp.tid()
+  worldid = first_world + local
   count = count_in[worldid]
-  row = int(0)
-  hi = count
-  while hi - row > 1:
-    mid = (row + hi) // 2
-    if _sparse_offset(offsets_in, worldid, mid) <= first:
-      row = mid
-    else:
-      hi = mid
-  shift = efc_J_rowadr_in[worldid, order_in[worldid, row]] - _sparse_offset(offsets_in, worldid, row)
-  for i in range(first, last):
-    while row + 1 < count and _sparse_offset(offsets_in, worldid, row + 1) <= i:
-      row += 1
-      shift = efc_J_rowadr_in[worldid, order_in[worldid, row]] - _sparse_offset(offsets_in, worldid, row)
-    # Rows whose nonzeros are already in place do not move: with sorted contacts that is many.
-    if shift != 0:
-      source = i + wp.where(restore, 0, shift)
-      colind_out[worldid, i] = colind_in[worldid, source]
-      J_out[worldid, i] = J_in[worldid, source]
+  if row >= count:
+    return
+  start = _sparse_offset(offsets_in, worldid, row)
+  source = efc_J_rowadr_in[worldid, order_in[worldid, row]]
+  if source == start:
+    return
+  if row + 1 < count:
+    end = _sparse_offset(offsets_in, worldid, row + 1)
+  else:
+    end = _sparse_nnz(offsets_in, nnz_in, worldid)
+  src = wp.where(restore, local, worldid)
+  dst = wp.where(restore, worldid, local)
+  source = wp.where(restore, start, source)
+  for i in range(lane, end - start, lanes):
+    colind_out[dst, start + i] = colind_in[src, source + i]
+    J_out[dst, start + i] = J_in[src, source + i]
+
+
+def _move_sparse_rows(
+  rowadr: wp.array, count: wp.array, order: wp.array, offsets: wp.array, total: wp.array, colind: wp.array, J: wp.array
+):
+  """Reuse packed storage across independent worlds. Launch sizes are fixed for graph replay."""
+  nworld, capacity = J.shape
+  if not nworld or not capacity:
+    return
+  # Each element uses one int and one float. Bound the number of launch pairs on very large batches.
+  batch = min(nworld, max((nworld + 31) // 32, _SPARSE_COPY_BYTES // (8 * capacity)))
+  colind_sorted = wp.empty((batch, capacity), dtype=int)
+  J_sorted = wp.empty((batch, capacity), dtype=float)
+  rows = rowadr.shape[1]
+  # Aim for sixteen entries per lane on an average row. A lane strides over any extra entries.
+  width = max(1, (capacity + 8 * rows) // (16 * rows))
+  lanes = min(128, 1 << (width - 1).bit_length())
+  inputs = [rowadr, count, order, offsets, total]
+  for first in range(0, nworld, batch):
+    dim = (min(batch, nworld - first), rows, lanes)
+    wp.launch(
+      _sparse_move,
+      dim=dim,
+      inputs=inputs + [colind, J, first, lanes, False],
+      outputs=[colind_sorted, J_sorted],
+    )
+    wp.launch(
+      _sparse_move,
+      dim=dim,
+      inputs=inputs + [colind_sorted, J_sorted, first, lanes, True],
+      outputs=[colind, J],
+    )
 
 
 @wp.kernel
@@ -1200,6 +1226,7 @@ def constraints(m: types.Model, d: types.Data, nnz: wp.array | None = None):
   )
   inverse = wp.empty(shape, dtype=int)
   order = permutation(count, d.njmax, keys, _constraint_less, inverse)
+  del keys, rank  # Release sort keys before allocating the packed rows.
   wp.launch(
     _remap_contacts,
     dim=d.contact.efc_address.shape,
@@ -1245,28 +1272,14 @@ def constraints(m: types.Model, d: types.Data, nnz: wp.array | None = None):
       offsets = wp.empty_like(rownnz)
       total = wp.empty(0, dtype=int)
       wp.utils.array_scan(rownnz.reshape(-1), offsets.reshape(-1), False)
+      del rownnz
     else:
       offsets = wp.empty(shape, dtype=int)
       total = wp.empty(d.nworld, dtype=int)
       wp.launch(_sparse_offsets, dim=d.nworld, inputs=[d.efc.J_rownnz, count, order], outputs=[offsets, total])
-    chunks = (d.nworld, (d.njmax_nnz + _CHUNK - 1) // _CHUNK)
     colind = d.efc.J_colind.reshape((d.nworld, d.njmax_nnz))
     J = d.efc.J.reshape((d.nworld, d.njmax_nnz))
-    colind_sorted = wp.empty_like(colind)
-    J_sorted = wp.empty_like(J)
-    wp.launch(
-      _sparse_move,
-      dim=chunks,
-      inputs=[d.efc.J_rowadr, count, order, offsets, total, colind, J, False],
-      outputs=[colind_sorted, J_sorted],
-    )
-    # Before the rows take their new addresses.
-    wp.launch(
-      _sparse_move,
-      dim=chunks,
-      inputs=[d.efc.J_rowadr, count, order, offsets, total, colind_sorted, J_sorted, True],
-      outputs=[colind, J],
-    )
+    _move_sparse_rows(d.efc.J_rowadr, count, order, offsets, total, colind, J)
     if blocks:
       block_keys = _BlockKeys()
       block_keys.adr = d.efc.jtdaj_adr

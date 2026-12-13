@@ -1400,7 +1400,8 @@ class SortTest(parameterized.TestCase):
       offsets = wp.array((np.cumsum(flat) - flat).reshape(sorted_nnz.shape), dtype=int)
       total = wp.empty(0, dtype=int)
     else:
-      offsets = wp.empty((nworld, njmax), dtype=int)
+      # Host validation reads the whole allocation, including the unused rows.
+      offsets = wp.full((nworld, njmax), -1, dtype=int)
       total = wp.empty(nworld, dtype=int)
       wp.launch(
         sort._sparse_offsets,
@@ -1409,16 +1410,25 @@ class SortTest(parameterized.TestCase):
         outputs=[offsets, total],
       )
       np.testing.assert_array_equal(total.numpy(), sorted_nnz[:nworld].sum(axis=1))
+      actual = offsets.numpy()
       for world in range(nworld):
-        np.testing.assert_array_equal(offsets.numpy()[world, : counts[world]], local[world, : counts[world]])
+        np.testing.assert_array_equal(actual[world, : counts[world]], local[world, : counts[world]])
+        np.testing.assert_array_equal(actual[world, counts[world] :], -1)
     colind_wp, J_wp = wp.array(colind, dtype=int), wp.array(J, dtype=float)
     # Elements that do not move are not copied: poison their slots in the copy.
     colind_sorted, J_sorted = wp.full(colind.shape, -1, dtype=int), wp.full(J.shape, wp.nan, dtype=float)
     inputs = [wp.array(rowadr, dtype=int), wp.array(counts, dtype=int), wp.array(order, dtype=int), offsets, total]
-    chunks = (nworld, (capacity + sort._CHUNK - 1) // sort._CHUNK)
-    wp.launch(sort._sparse_move, dim=chunks, inputs=inputs + [colind_wp, J_wp, False], outputs=[colind_sorted, J_sorted])
+    dim = (nworld, njmax, 4)
+    wp.launch(sort._sparse_move, dim=dim, inputs=inputs + [colind_wp, J_wp, 0, 4, False], outputs=[colind_sorted, J_sorted])
     self.assertTrue(np.any(colind_sorted.numpy() == -1))
-    wp.launch(sort._sparse_move, dim=chunks, inputs=inputs + [colind_sorted, J_sorted, True], outputs=[colind_wp, J_wp])
+    wp.launch(sort._sparse_move, dim=dim, inputs=inputs + [colind_sorted, J_sorted, 0, 4, True], outputs=[colind_wp, J_wp])
+    np.testing.assert_array_equal(colind_wp.numpy(), expected_colind)
+    np.testing.assert_array_equal(J_wp.numpy(), expected_J)
+
+    # Reuse the same scratch for both worlds. The second scan starts partway through the offsets.
+    colind_wp, J_wp = wp.array(colind, dtype=int), wp.array(J, dtype=float)
+    with mock.patch.object(sort, "_SPARSE_COPY_BYTES", 1):
+      sort._move_sparse_rows(*inputs, colind_wp, J_wp)
     np.testing.assert_array_equal(colind_wp.numpy(), expected_colind)
     np.testing.assert_array_equal(J_wp.numpy(), expected_J)
 
@@ -1505,7 +1515,7 @@ class SortTest(parameterized.TestCase):
     for name, value in results[0].items():
       np.testing.assert_array_equal(value, results[1][name], err_msg=name)
 
-  @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"))
+  @parameterized.product(nworld=(1, 2, 5), cone=("pyramidal", "elliptic"))
   def test_sparse_offsets_paths(self, nworld, cone):
     """A scan over all worlds and a walk of each world pack the same sorted sparse rows."""
     _, _, m, d = test_data.fixture(
@@ -1549,7 +1559,9 @@ class SortTest(parameterized.TestCase):
     for scan_max in (sort._SCAN_MAX, 0):
       for target, value in initial:
         wp.copy(target, value)
-      with mock.patch.object(sort, "_SCAN_MAX", scan_max):
+      # Compare a full copy with two-world batches, including a short final batch.
+      budget = sort._SPARSE_COPY_BYTES if scan_max else 2 * 8 * d.njmax_nnz
+      with mock.patch.object(sort, "_SCAN_MAX", scan_max), mock.patch.object(sort, "_SPARSE_COPY_BYTES", budget):
         sort.constraints(m, d)
       self.assertFalse(np.array_equal(d.efc.J.numpy(), before))
       _assert_jtdaj_blocks(self, d)
