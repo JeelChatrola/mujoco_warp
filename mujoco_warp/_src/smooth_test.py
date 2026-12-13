@@ -1406,6 +1406,58 @@ class SmoothTest(parameterized.TestCase):
         )
         np.testing.assert_allclose(joint_frc, expected, atol=3e-4, err_msg=f"world {w}, dof {v}")
 
+  @parameterized.parameters(1, 2)
+  def test_shared_branch_stages(self, nworld):
+    """Compare split and whole paths over multiple roots and nested forks."""
+    xml = f"""
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/><geom size=".1" contype="0" conaffinity="0"/>
+            {'<body pos=".01 0 0">' * 32}
+            <body>
+              <joint axis="0 1 0"/><geom size=".05" contype="0" conaffinity="0"/>
+              <body pos=".2 0 0">
+                <joint type="ball"/><geom size=".05" contype="0" conaffinity="0"/>
+              </body>
+              <replicate count="128" offset=".01 0 0"><body/></replicate>
+            </body>
+            <body pos=".1 .2 0"/>
+            {"</body>" * 32}
+          </body>
+          <body><body pos="0 .1 0"/></body>
+        </worldbody>
+      </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, qvel_noise=0.5, qpos_noise=0.1, nworld=nworld)
+    self.assertLen(m.branch_stages, 3)
+    bodies = np.concatenate([stage[0].numpy() for stage in m.branch_stages])
+    np.testing.assert_array_equal(np.sort(bodies), np.arange(1, mjm.nbody))
+    self.assertIs(smooth._branch_traversal(m, d, True)[0][0], m.body_branches)
+    self.assertIs(smooth._branch_traversal(m, d, False)[0][0], m.body_branches)
+
+    m.kinematics_lanes = ()  # exercise the branch implementation on both devices
+    if nworld > 1:
+      vel = d.qvel.numpy().copy()
+      vel[1] *= -2
+      d.qvel.assign(vel)
+    d.qacc.fill_(0.75)
+
+    def evaluate(stages):
+      with mock.patch.object(smooth, "_branch_traversal", return_value=stages):
+        d.cvel.zero_()
+        d.cdof_dot.zero_()
+        d.cacc.zero_()
+        smooth.kinematics1(m, d)
+        mjw.com_vel(m, d)
+        smooth._rne_cacc_world(m, d)
+        smooth._rne_cacc_forward(m, d, flg_acc=True)
+        return [arr.numpy().copy() for arr in (d.xpos, d.xquat, d.xanchor, d.xaxis, d.cvel, d.cdof_dot, d.cacc)]
+
+    reference = evaluate(((m.body_branches, m.body_branch_start),))
+    for expected, actual in zip(reference, evaluate(m.branch_stages)):
+      np.testing.assert_array_equal(expected, actual)
+
   def test_com_vel(self):
     """Tests com_vel."""
     _, mjd, m, d = test_data.fixture("pendula.xml")

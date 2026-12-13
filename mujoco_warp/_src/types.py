@@ -1874,6 +1874,7 @@ class Model:
     body_subtree_treeid: tree id for subtree sleep checks (-1 if mixed/static) (nbody,)
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
+    branch_stages: disjoint chains by launch depth for trees with many shared paths
     kinematics_lanes: lanes of each kinematics launch; empty selects the branch traversal
     mocap_bodyid: id of body for mocap                       (nmocap,)
     body_fluid_ellipsoid: does body use ellipsoid fluid      (nbody,)
@@ -2547,6 +2548,7 @@ class Model:
   body_subtree_treeid: array("nbody", int)
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
+  branch_stages: tuple[tuple[wp.array, wp.array], ...]
   kinematics_lanes: tuple[LaneSet, ...]
   mocap_bodyid: array("nmocap", int)
   body_fluid_ellipsoid: array("nbody", bool)

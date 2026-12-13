@@ -731,6 +731,23 @@ def _kinematics_lanes_launch(m: Model, d: Data):
     )
 
 
+def _branch_traversal(m: Model, d: Data, enable_sleep: bool):
+  # Sleeping branches use the leaf's tree to decide whether to process the whole path.
+  paths = ((m.body_branches, m.body_branch_start),)
+  if enable_sleep or not m.branch_stages:
+    return paths
+
+  # Splitting reduces work but also parallelism, and needs an extra launch per fork level.
+  visits = m.body_branches.size * d.nworld
+  extra = len(m.branch_stages) - 1
+  if d.qpos.device.is_cuda:
+    if m.nbranch < 1024 or m.nbranch * d.nworld < 131072 or visits < 8388608 * extra:
+      return paths
+  elif visits < 8192 * extra:
+    return paths
+  return m.branch_stages
+
+
 @event_scope
 def kinematics1(m: Model, d: Data):
   """Computes body poses and joint anchors and axes."""
@@ -739,31 +756,32 @@ def kinematics1(m: Model, d: Data):
     return
 
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
-  wp.launch(
-    _kinematics_branch(enable_sleep),
-    dim=(d.nworld, m.nbranch),
-    inputs=[
-      m.qpos0,
-      m.body_parentid,
-      m.body_mocapid,
-      m.body_jntnum,
-      m.body_jntadr,
-      m.body_treeid,
-      m.body_pos,
-      m.body_quat,
-      m.jnt_type,
-      m.jnt_qposadr,
-      m.jnt_pos,
-      m.jnt_axis,
-      m.body_branches,
-      m.body_branch_start,
-      d.qpos,
-      d.mocap_pos,
-      d.mocap_quat,
-      d.tree_awake,
-    ],
-    outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis],
-  )
+  for bodies, offsets in _branch_traversal(m, d, enable_sleep):
+    wp.launch(
+      _kinematics_branch(enable_sleep),
+      dim=(d.nworld, offsets.size - 1),
+      inputs=[
+        m.qpos0,
+        m.body_parentid,
+        m.body_mocapid,
+        m.body_jntnum,
+        m.body_jntadr,
+        m.body_treeid,
+        m.body_pos,
+        m.body_quat,
+        m.jnt_type,
+        m.jnt_qposadr,
+        m.jnt_pos,
+        m.jnt_axis,
+        bodies,
+        offsets,
+        d.qpos,
+        d.mocap_pos,
+        d.mocap_quat,
+        d.tree_awake,
+      ],
+      outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis],
+    )
 
 
 @event_scope
@@ -2238,25 +2256,26 @@ def _cacc_branch(enable_sleep: bool = False):
 
 def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False):
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
-  wp.launch(
-    _cacc_branch(enable_sleep),
-    dim=(d.nworld, m.nbranch),
-    inputs=[
-      m.body_parentid,
-      m.body_dofnum,
-      m.body_dofadr,
-      m.body_treeid,
-      m.body_branches,
-      m.body_branch_start,
-      d.qvel,
-      d.qacc,
-      d.cdof,
-      d.tree_awake,
-      d.cdof_dot,
-      flg_acc,
-    ],
-    outputs=[d.cacc],
-  )
+  for bodies, offsets in _branch_traversal(m, d, enable_sleep):
+    wp.launch(
+      _cacc_branch(enable_sleep),
+      dim=(d.nworld, offsets.size - 1),
+      inputs=[
+        m.body_parentid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.body_treeid,
+        bodies,
+        offsets,
+        d.qvel,
+        d.qacc,
+        d.cdof,
+        d.tree_awake,
+        d.cdof_dot,
+        flg_acc,
+      ],
+      outputs=[d.cacc],
+    )
 
 
 @cache_kernel
@@ -3544,10 +3563,11 @@ def _comvel_root(cvel_out: wp.array2d[wp.spatial_vector]):
 
 
 @cache_kernel
-def _comvel_branch(enable_sleep: bool = False):
+def _comvel_branch(enable_sleep: bool = False, continuation: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
+    body_parentid: wp.array[int],
     body_jntnum: wp.array[int],
     body_jntadr: wp.array[int],
     body_dofadr: wp.array[int],
@@ -3576,6 +3596,8 @@ def _comvel_branch(enable_sleep: bool = False):
     cdof = cdof_in[worldid]
 
     cvel = wp.spatial_vector()
+    if wp.static(continuation):
+      cvel = cvel_out[worldid, body_parentid[body_branches[start]]]
     for i in range(start, end):
       bodyid = body_branches[i]
       dofid = body_dofadr[bodyid]
@@ -3637,23 +3659,25 @@ def com_vel(m: Model, d: Data):
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   wp.launch(_comvel_root, dim=(d.nworld, 6), inputs=[], outputs=[d.cvel])
 
-  wp.launch(
-    _comvel_branch(enable_sleep),
-    dim=(d.nworld, m.nbranch),
-    inputs=[
-      m.body_jntnum,
-      m.body_jntadr,
-      m.body_dofadr,
-      m.body_treeid,
-      m.jnt_type,
-      m.body_branches,
-      m.body_branch_start,
-      d.qvel,
-      d.cdof,
-      d.tree_awake,
-    ],
-    outputs=[d.cvel, d.cdof_dot],
-  )
+  for stage, (bodies, offsets) in enumerate(_branch_traversal(m, d, enable_sleep)):
+    wp.launch(
+      _comvel_branch(enable_sleep, stage > 0),
+      dim=(d.nworld, offsets.size - 1),
+      inputs=[
+        m.body_parentid,
+        m.body_jntnum,
+        m.body_jntadr,
+        m.body_dofadr,
+        m.body_treeid,
+        m.jnt_type,
+        bodies,
+        offsets,
+        d.qvel,
+        d.cdof,
+        d.tree_awake,
+      ],
+      outputs=[d.cvel, d.cdof_dot],
+    )
 
 
 @cache_kernel
