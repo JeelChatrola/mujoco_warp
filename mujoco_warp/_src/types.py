@@ -1717,8 +1717,6 @@ class Model:
     wrap_type: wrap object type (WrapType)                   (nwrap,)
     wrap_objid: object id: geom, site, joint                 (nwrap,)
     wrap_prm: divisor, coef, site id, hinge winding in qpos0 (*, nwrap)
-    jnt_actuatorlist: offsets and actuator ids for multiply driven joints, empty if none
-    tendon_actuatorlist: offsets and actuator ids for multiply driven tendons, empty if none
     actuator_trntype: transmission type (TrnType)            (nactuator,)
     actuator_dyntype: dynamics type (DynType)                (nactuator,)
     actuator_gaintype: gain type (GainType)                  (nactuator,)
@@ -1787,6 +1785,8 @@ class Model:
 
     # warp only fields:
     bvh_next: next node after a mesh subtree (-1 at end)       (nraybvh,)
+    jnt_actuatorlist: offsets and actuator ids for multiply driven joints, empty if none
+    tendon_actuatorlist: offsets and actuator ids for multiply driven tendons, empty if none
     nefmK: number of non-zeros in effective flex stiffness matrix
     nefmdof: number of covered flex vertex triples
     nefmL: number of non-zeros in 1D rod effective Cholesky factor
@@ -2401,8 +2401,6 @@ class Model:
   wrap_type: array("nwrap", int)
   wrap_objid: array("nwrap", int)
   wrap_prm: array("*", "nwrap", float)
-  jnt_actuatorlist: array("njnt_actuatorlist", int)
-  tendon_actuatorlist: array("ntendon_actuatorlist", int)
   actuator_trntype: array("nactuator", int)
   actuator_dyntype: array("nactuator", int)
   actuator_gaintype: array("nactuator", int)
@@ -2470,6 +2468,8 @@ class Model:
   mapD2M: array("nC", int)
   # warp only fields:
   bvh_next: array("nraybvh", int)
+  jnt_actuatorlist: array("njnt_actuatorlist", int)
+  tendon_actuatorlist: array("ntendon_actuatorlist", int)
   nefmK: int
   nefmdof: int
   nefmL: int
