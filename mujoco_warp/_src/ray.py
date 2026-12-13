@@ -17,10 +17,13 @@ from typing import Tuple
 
 import warp as wp
 
+from mujoco_warp._src.block_cholesky import ctz64
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
+from mujoco_warp._src.types import RANGEFINDER_TILE_HEIGHT
+from mujoco_warp._src.types import RANGEFINDER_TILE_WIDTH
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
@@ -946,6 +949,170 @@ def _ray_geom_mesh(
     return -1.0, wp.vec3()
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _camera_rays(
+  # Model:
+  ngeom: int,
+  nmeshface: int,
+  body_weldid: wp.array[int],
+  geom_type: wp.array[int],
+  geom_bodyid: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_matid: wp.array2d[int],
+  geom_group: wp.array[int],
+  geom_size: wp.array2d[wp.vec3],
+  geom_rgba: wp.array2d[wp.vec4],
+  mesh_vertadr: wp.array[int],
+  mesh_faceadr: wp.array[int],
+  mesh_vert: wp.array[wp.vec3],
+  mesh_face: wp.array[wp.vec3i],
+  hfield_size: wp.array[wp.vec4],
+  hfield_nrow: wp.array[int],
+  hfield_ncol: wp.array[int],
+  hfield_adr: wp.array[int],
+  hfield_data: wp.array[float],
+  mat_rgba: wp.array2d[wp.vec4],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  # In:
+  tiles: wp.array[wp.vec4i],
+  pnt: wp.array2d[wp.vec3],
+  vec: wp.array2d[wp.vec3],
+  bodyexclude: wp.array[int],
+  mask: wp.array2d[bool],
+  mask_id: wp.array[int],
+  # Out:
+  dist_out: wp.array2d[float],
+  normal_out: wp.array2d[wp.vec3],
+):
+  worldid, tileid, lane = wp.tid()
+  tile = tiles[tileid]
+  first = tile[0]
+  if mask.shape[0] > 0 and not mask[worldid, mask_id[first]]:
+    return
+
+  x = lane % RANGEFINDER_TILE_WIDTH
+  y = lane // RANGEFINDER_TILE_WIDTH
+  active = x < tile[2] and y < tile[3]
+  rayid = wp.where(active, first + y * tile[1] + x, first)
+  ray_origin = pnt[worldid, rayid]
+  ray_dir = vec[worldid, rayid]
+
+  # Bound the actual rays, including clipped tiles, off-center intrinsics and rotated cameras.
+  last = first + (tile[3] - 1) * tile[1] + tile[2] - 1
+  origin = 0.5 * (pnt[worldid, first] + pnt[worldid, last])
+  axis = wp.normalize(vec[worldid, first] + vec[worldid, last])
+  delta = ray_origin - origin
+  diff = ray_dir - axis
+  radius = wp.sqrt(wp.tile_max(wp.tile(wp.dot(delta, delta)))[0])
+  spread = wp.sqrt(wp.tile_max(wp.tile(wp.dot(diff, diff)))[0])
+
+  min_dist = float(MJ_MAXVAL)
+  min_normal = wp.vec3()
+  for start in range(0, ngeom, wp.static(RANGEFINDER_TILE_WIDTH * RANGEFINDER_TILE_HEIGHT)):
+    g = start + lane
+    flag = wp.uint32(0)
+    if g < ngeom:
+      kind = geom_type[g]
+      # The scaled ellipsoid quadratic can admit hits beyond its geometric bound for thin axes.
+      visible = kind == GeomType.PLANE or kind == GeomType.HFIELD or kind == GeomType.ELLIPSOID
+      if not visible:
+        size = geom_size[worldid % geom_size.shape[0], g]
+        bound = wp.length(size)
+        if kind == GeomType.CAPSULE:
+          bound = size[0] + size[1]
+        center = geom_xpos_in[worldid, g] - origin
+        closest = center - wp.max(0.0, wp.dot(center, axis)) * axis
+        # A hit at parameter t deviates by at most radius + t * spread.
+        far = wp.length(center) + radius + bound
+        reach = bound + radius + far * (spread + 0.002)
+        visible = wp.dot(closest, closest) <= reach * reach
+      if visible:
+        flag = wp.uint32(1) << wp.uint32(lane)
+
+    # One bit per geom. All pixels visit the survivors in geom order, preserving ties.
+    bits = wp.tile_sum(wp.tile(flag))[0]
+    while bits != wp.uint32(0):
+      geomid = start + ctz64(wp.uint64(bits))
+      bits = bits & (bits - wp.uint32(1))
+      dist, normal = _ray_geom_mesh(
+        nmeshface,
+        body_weldid,
+        geom_type,
+        geom_bodyid,
+        geom_dataid,
+        geom_matid,
+        geom_group,
+        geom_size,
+        geom_rgba,
+        mesh_vertadr,
+        mesh_faceadr,
+        mesh_vert,
+        mesh_face,
+        hfield_size,
+        hfield_nrow,
+        hfield_ncol,
+        hfield_adr,
+        hfield_data,
+        mat_rgba,
+        geom_xpos_in,
+        geom_xquat_in,
+        worldid,
+        ray_origin,
+        ray_dir,
+        vec6(MJ_MAXVAL),
+        True,
+        bodyexclude[rayid],
+        geomid,
+      )
+      if dist >= 0.0 and dist < min_dist:
+        min_dist = dist
+        min_normal = normal
+
+  if active:
+    dist_out[worldid, rayid] = wp.where(min_dist < MJ_MAXVAL, min_dist, -1.0)
+    normal_out[worldid, rayid] = min_normal
+
+
+def _ray_inputs(m: Model, d: Data):
+  return [
+    m.ngeom,
+    m.nmeshface,
+    m.body_weldid,
+    m.geom_type,
+    m.geom_bodyid,
+    m.geom_dataid,
+    m.geom_matid,
+    m.geom_group,
+    m.geom_size,
+    m.geom_rgba,
+    m.mesh_vertadr,
+    m.mesh_faceadr,
+    m.mesh_vert,
+    m.mesh_face,
+    m.hfield_size,
+    m.hfield_nrow,
+    m.hfield_ncol,
+    m.hfield_adr,
+    m.hfield_data,
+    m.mat_rgba,
+    d.geom_xpos,
+    d.geom_xquat,
+  ]
+
+
+def camera_rays(m: Model, d: Data, pnt: wp.array, vec: wp.array, mask: wp.array, dist: wp.array, normal: wp.array):
+  """Intersect a block of adjacent camera pixels with a shared list of possible geoms."""
+  wp.launch_tiled(
+    _camera_rays,
+    dim=(d.nworld, m.rangefinder_tiles.shape[0]),
+    inputs=[*_ray_inputs(m, d), m.rangefinder_tiles, pnt, vec, m.sensor_rangefinder_bodyid, mask, m.sensor_rangefinder_adr],
+    outputs=[dist, normal],
+    block_dim=RANGEFINDER_TILE_WIDTH * RANGEFINDER_TILE_HEIGHT,
+  )
+
+
 @wp.kernel(module="unique")
 def _ray(
   # Model:
@@ -1339,28 +1506,7 @@ def rays(
       _ray,
       dim=(d.nworld, pnt.shape[1]),
       inputs=[
-        m.ngeom,
-        m.nmeshface,
-        m.body_weldid,
-        m.geom_type,
-        m.geom_bodyid,
-        m.geom_dataid,
-        m.geom_matid,
-        m.geom_group,
-        m.geom_size,
-        m.geom_rgba,
-        m.mesh_vertadr,
-        m.mesh_faceadr,
-        m.mesh_vert,
-        m.mesh_face,
-        m.hfield_size,
-        m.hfield_nrow,
-        m.hfield_ncol,
-        m.hfield_adr,
-        m.hfield_data,
-        m.mat_rgba,
-        d.geom_xpos,
-        d.geom_xquat,
+        *_ray_inputs(m, d),
         pnt,
         vec,
         geomgroup,

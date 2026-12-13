@@ -1727,6 +1727,17 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.sensor_rangefinder_adr = np.repeat(rf_sensors, rf_nrays)
   m.rangefinder_sensor_adr = np.full(mjm.nsensor, -1)
   m.rangefinder_sensor_adr[rf_sensors] = np.cumsum(rf_nrays) - rf_nrays
+  # Keep edge tiles within one sensor so a block shares a single activation mask.
+  tiles = []
+  if mjm.ngeom >= 16 and m.nrangefinder >= max(256, 32 * len(rf_sensors)):
+    tw, th = types.RANGEFINDER_TILE_WIDTH, types.RANGEFINDER_TILE_HEIGHT
+    for sid in rf_sensors:
+      w, h = (1, 1) if mjm.sensor_objtype[sid] == types.ObjType.SITE else mjm.cam_resolution[mjm.sensor_objid[sid]]
+      y, x = np.mgrid[0:h:th, 0:w:tw].reshape(2, -1)
+      start = m.rangefinder_sensor_adr[sid] + y * w + x
+      tiles.append(np.stack((start, np.full_like(x, w), np.minimum(tw, w - x), np.minimum(th, h - y)), axis=1))
+  m.rangefinder_tiles = np.concatenate(tiles).astype(np.int32) if tiles else np.empty((0, 4), dtype=np.int32)
+
   m.collision_sensor_adr = np.full(mjm.nsensor, -1)
   m.collision_sensor_adr[sensor_collision_adr] = np.arange(len(sensor_collision_adr))
   m.sensor_touch_adr = np.nonzero(mjm.sensor_type == mujoco.mjtSensor.mjSENS_TOUCH)[0]
@@ -2353,6 +2364,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   sizes = {f.name: getattr(m, f.name) for f in dataclasses.fields(types.Model) if f.type is int}
   sizes.update(
     {
+      "nrangefinder_tile": len(m.rangefinder_tiles),
       "nbody_branches": len(m.body_branches),
       "nbranch_start": len(m.body_branch_start),
       "nbodyfree": sum(body_is_free),

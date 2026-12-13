@@ -1209,7 +1209,6 @@ def _compute_sensor_pos(
     rangefinder_pnt = wp.empty((d.nworld, m.nrangefinder), dtype=wp.vec3)
     rangefinder_vec = wp.empty((d.nworld, m.nrangefinder), dtype=wp.vec3)
     rangefinder_dist = wp.empty((d.nworld, m.nrangefinder), dtype=float)
-    rangefinder_geomid = wp.empty((d.nworld, m.nrangefinder), dtype=int)
     rangefinder_normal = wp.empty((d.nworld, m.nrangefinder), dtype=wp.vec3)
 
     def _run_rangefinder():
@@ -1234,21 +1233,24 @@ def _compute_sensor_pos(
         ],
         outputs=[rangefinder_pnt, rangefinder_vec],
       )
-      # TODO(team): use BVH for high-resolution camera rangefinders
-      ray.rays(
-        m,
-        d,
-        rangefinder_pnt,
-        rangefinder_vec,
-        vec6(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL),
-        True,
-        m.sensor_rangefinder_bodyid,
-        rangefinder_dist,
-        rangefinder_geomid,
-        rangefinder_normal,
-        mask=sensor_compute if sensor_compute.shape[0] > 0 else None,
-        mask_id=m.sensor_rangefinder_adr if sensor_compute.shape[0] > 0 else None,
-      )
+      if m.rangefinder_tiles.shape[0] and rangefinder_pnt.device.is_cuda:
+        ray.camera_rays(m, d, rangefinder_pnt, rangefinder_vec, sensor_compute, rangefinder_dist, rangefinder_normal)
+      else:
+        rangefinder_geomid = wp.empty((d.nworld, m.nrangefinder), dtype=int)
+        ray.rays(
+          m,
+          d,
+          rangefinder_pnt,
+          rangefinder_vec,
+          vec6(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL),
+          True,
+          m.sensor_rangefinder_bodyid,
+          rangefinder_dist,
+          rangefinder_geomid,
+          rangefinder_normal,
+          mask=sensor_compute if sensor_compute.shape[0] > 0 else None,
+          mask_id=m.sensor_rangefinder_adr if sensor_compute.shape[0] > 0 else None,
+        )
       wp.launch(
         _sensor_rangefinder,
         dim=(d.nworld, m.nrangefinder),

@@ -37,6 +37,9 @@ MJ_MAX_EPAHORIZON = 24
 # maximum average number of trianglarfaces EPA can insert at each iteration
 MJ_MAX_EPAFACES = 5
 
+RANGEFINDER_TILE_WIDTH = 8
+RANGEFINDER_TILE_HEIGHT = 4
+
 TILE_SIZE_JTDAJ_SPARSE = 16
 TILE_SIZE_JTDAJ_DENSE = 16
 TILE_SIZE_CHOLESKY_LARGE = 32
@@ -1926,6 +1929,7 @@ class Model:
     sensor_stage_pos_adr: addresses for all stage-pos sensors
     sensor_stage_vel_adr: addresses for all stage-vel sensors
     sensor_stage_acc_adr: addresses for all stage-acc sensors
+    rangefinder_tiles: first ray, image width, tile width and height (nrangefinder_tile, 4)
     sensor_rangefinder_adr: map rangefinder ray id to sensor id (nrangefinder,)
     rangefinder_sensor_adr: map sensor id to starting rangefinder ray id (nsensor,)
     sensor_collision_start_adr: address for sensor's first
@@ -2578,6 +2582,7 @@ class Model:
   sensor_stage_pos_adr: array("nsensor_stage_pos", int)
   sensor_stage_vel_adr: array("nsensor_stage_vel", int)
   sensor_stage_acc_adr: array("nsensor_stage_acc", int)
+  rangefinder_tiles: array("nrangefinder_tile", wp.vec4i)
   sensor_rangefinder_adr: array("nrangefinder", int)
   rangefinder_sensor_adr: array("nsensor", int)
   sensor_collision_start_adr: array("nsensor_collision_start_adr", int)
