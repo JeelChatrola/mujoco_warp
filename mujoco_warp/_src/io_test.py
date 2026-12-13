@@ -2499,6 +2499,27 @@ class IOTest(parameterized.TestCase):
     mjwarp.reset_data(m, d)
     mjwarp.forward(m, d)
 
+  def test_batched_empty_arrays(self):
+    """Empty fields keep their dtype, batch axis and leading zero strides."""
+    mjm = mujoco.MjModel.from_xml_string("<mujoco/>")
+    batch_sizes = {"geom_size": 2, "cam_mat0": 3, "mat_texid": 4}
+    m = mjwarp.put_model(mjm, batch_sizes=batch_sizes)
+    d = mjwarp.put_data(mjm, mujoco.MjData(mjm), nworld=5)
+    blank = mjwarp.make_data(mjm, nworld=5)
+    for array, shape, dtype, tail in (
+      (m.geom_size, (2, 0), wp.vec3, (3,)),
+      (m.cam_mat0, (3, 0), wp.mat33, (3, 3)),
+      (m.mat_texid, (4, 0, int(mujoco.mjtTextureRole.mjNTEXROLE)), wp.int32, ()),
+      (d.qpos, (5, 0), wp.float32, ()),
+      (blank.cam_xmat, (5, 0), wp.mat33, (3, 3)),
+    ):
+      self.assertEqual(array.shape, shape)
+      self.assertEqual(array.dtype, dtype)
+      self.assertEqual(array.strides, wp.empty(shape, dtype=dtype).strides)
+      self.assertEqual(array.numpy().shape, shape + tail)
+      self.assertTrue(array._is_batched)
+    self.assertIsNot(d.cam_xmat, blank.cam_xmat)
+
   def test_put_model_batch_sizes(self):
     """Test put_model can allocate selected batched Model fields per world."""
     mjm = mujoco.MjModel.from_xml_string(
