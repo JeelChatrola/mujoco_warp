@@ -318,7 +318,10 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     )
 
   # Flex instances follow the geom instances, with ids after every world's geoms.
-  records = wp.empty(nworld * rc.bvh_ngeom + len(flexes), dtype=wo.Instance)
+  # Capture only integer offsets. A kernel closure retaining rc also keeps the scene alive.
+  flex_offset = nworld * rc.bvh_ngeom
+  flex_id_offset = nworld * mjm.ngeom
+  records = wp.empty(flex_offset + len(flexes), dtype=wo.Instance)
 
   @wp.kernel(module="unique", enable_backward=False)
   def write_flex_instances(
@@ -330,11 +333,11 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     instances_out: wp.array[wo.Instance],
   ):
     i = wp.tid()
-    instances_out[wp.static(nworld * rc.bvh_ngeom) + i] = wo.make_instance(
+    instances_out[wp.static(flex_offset) + i] = wo.make_instance(
       wp.identity(3, float),
       wp.vec3(0.0),
       traversable[i],
-      wp.uint32(wp.static(nworld * mjm.ngeom) + flexid[i]),
+      wp.uint32(wp.static(flex_id_offset) + flexid[i]),
       wp.uint32(_TRIANGLE_SBT_OFFSET),
       mask[i],
       wp.uint32(wp.static(int(wo.InstanceFlags.DISABLE_ANYHIT))),
@@ -357,7 +360,7 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     mesh_traversable=mesh_traversable,
     hfield_traversable=hfield_traversable,
     primitive_traversable=primitive_traversable,
-    instances=records[: nworld * rc.bvh_ngeom].reshape((nworld, rc.bvh_ngeom)),
+    instances=records[:flex_offset].reshape((nworld, rc.bvh_ngeom)),
     ias=None,
     extent=extent,
     planes=tuple(int(gi) for gi in rc.enabled_geom_ids.numpy() if mjm.geom_type[gi] == GeomType.PLANE),
