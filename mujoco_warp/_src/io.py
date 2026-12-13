@@ -4104,7 +4104,7 @@ def put_data(
     np.add(start[:, None], column, out=efc_address, where=valid)
   contact.efc_address = _contact_array(efc_address, nworld, (naconmax, sizes["nmaxpyramid"]), int, fill=-1)
   contact.worldid = wp.zeros(naconmax, dtype=int)
-  if mjd.ncon:
+  if nworld > 1 and mjd.ncon:
     dst = contact.worldid[: nworld * mjd.ncon].reshape((nworld, mjd.ncon))
     _copy_worlds(dst.transpose(), np.arange(nworld, dtype=np.int32))
   con_type = np.full(mjd.ncon, int(types.ContactType.CONSTRAINT), dtype=int)
