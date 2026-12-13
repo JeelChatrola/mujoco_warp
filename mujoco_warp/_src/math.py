@@ -381,10 +381,13 @@ def _adj_safe_sqrt(x: float, adj_ret: float):
     wp.adjoint[x] += adj_ret / (2.0 * wp.sqrt(x))
 
 
-@wp.func
-def upper_tri_index(n: int, i: int, j: int) -> int:
+def upper_tri_index_host(n: int, i: int, j: int) -> int:
   """Returns index of a_ij = a_ji in upper triangular matrix (excluding diagonal)."""
   return (i * (2 * n - i - 3)) // 2 + j - 1
+
+
+# Model construction calls the Python function directly, avoiding dispatch per pair.
+upper_tri_index = wp.func(upper_tri_index_host)
 
 
 def upper_trid_index(n: int, i: int, j: int) -> int:
