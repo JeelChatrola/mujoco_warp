@@ -696,6 +696,23 @@ class IOTest(parameterized.TestCase):
     self.assertEqual(io._calculate_max_contact_nnz(mjm), expected)
     self.assertEqual(io._calculate_max_contact_nnz(mjm, io._nxn_pairid_contact(mjm)), expected)
 
+  def test_contact_width_chunk_boundaries(self):
+    """An exclusion forces an exact width search. The widest pair occurs in the second chunk."""
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <replicate count="400" offset=".1 0 0"><body><joint/><geom size=".01"/></body></replicate>
+          <body name="a"><freejoint/><geom size=".01"/></body>
+          <body name="b"><freejoint/><geom size=".01"/></body>
+          <body name="c"><freejoint/><geom size=".01"/></body>
+        </worldbody>
+        <contact><exclude body1="a" body2="b"/></contact>
+      </mujoco>
+    """)
+    mask = io._contact_pairs(mjm, True)
+    for pairs in (mask, None, io._nxn_pairid_contact(mjm)):
+      self.assertEqual(io._calculate_max_contact_nnz(mjm, pairs), 12)
+
   def test_max_efc_J_rownnz(self):
     """Bound constraint rows by the widest contact, equality, friction or limit row."""
     mjm = mujoco.MjModel.from_xml_string(

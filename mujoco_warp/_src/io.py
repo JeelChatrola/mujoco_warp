@@ -1462,26 +1462,39 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     nxn_include = contact
     m.nxn_contact_mask = np.packbits(contact, bitorder="little")
     m.nxn_pairid_dense = np.empty((0, 2), dtype=np.int32)
-    m.nxn_pairid_filtered = np.full((np.count_nonzero(contact), 2), -1, dtype=np.int32)
   else:
     nxn_include = (contact > -2) | (nxn_pairid_collision >= 0)
     m.nxn_contact_mask = np.empty(0, dtype=np.uint8)
     m.nxn_pairid_dense = np.stack((contact, nxn_pairid_collision), axis=1)
-    m.nxn_pairid_filtered = m.nxn_pairid_dense[nxn_include]
 
-  m.nxn_geom_pair_filtered = _geom_pairs(mjm.ngeom, nxn_include)
-  m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (m.nxn_geom_pair_filtered, m.nxn_pairid_filtered[:, 0]))
-
-  if len(m.nxn_geom_pair_filtered) < 250_000:
+  npair = np.count_nonzero(nxn_include)
+  if npair < 250_000:
     opt.broadphase = types.BroadphaseType.NXN
   elif mjm.ngeom < 1000:
     opt.broadphase = types.BroadphaseType.SAP_TILE
   else:
     opt.broadphase = types.BroadphaseType.SAP_SEGMENTED
 
-  if m.nxn_geom_pair_filtered.shape[0] > 0:
-    b1 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 0]]
-    b2 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 1]]
+  # A sweep only queries the eligibility mask. Defer the three exhaustive
+  # NxN tables until requested, e.g. by an explicit broadphase override.
+  deferred = (
+    packed and opt.broadphase != types.BroadphaseType.NXN and not (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
+  )
+  if deferred:
+    m.nxn_geom_list = np.empty((0, 2), dtype=np.int32)
+    m.nxn_pairid_list = np.empty((0, 2), dtype=np.int32)
+    m.nxn_rowadr, m.geom_pair_type_count = _nxn_mask_stats(mjm, contact)
+    m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, contact)
+  else:
+    m.nxn_rowadr = np.empty(0, dtype=np.int32)
+    m.nxn_geom_list = _geom_pairs(mjm.ngeom, nxn_include)
+    m.nxn_pairid_list = np.full((npair, 2), -1, dtype=np.int32) if packed else m.nxn_pairid_dense[nxn_include]
+    m.geom_pair_type_count = _geom_pair_type_count(mjm, m.nxn_geom_list)
+    m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (m.nxn_geom_list, m.nxn_pairid_list[:, 0]))
+
+  if m.nxn_geom_list.shape[0] > 0:
+    b1 = mjm.geom_bodyid[m.nxn_geom_list[:, 0]]
+    b2 = mjm.geom_bodyid[m.nxn_geom_list[:, 1]]
     if mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP:
       # Group dynamic trees (>= 0), mocap (-2), and static (-1) so each group shares body_awake.
       k1 = np.where(mjm.body_treeid[b1] >= 0, mjm.body_treeid[b1], np.where(mjm.body_mocapid[mjm.body_rootid[b1]] >= 0, -2, -1))
@@ -1489,27 +1502,25 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       kmin = np.minimum(k1, k2)
       kmax = np.maximum(k1, k2)
       order = np.lexsort((kmax, kmin))
-      m.nxn_geom_pair_filtered = m.nxn_geom_pair_filtered[order]
-      m.nxn_pairid_filtered = m.nxn_pairid_filtered[order]
+      m.nxn_geom_list = m.nxn_geom_list[order]
+      m.nxn_pairid_list = m.nxn_pairid_list[order]
       kmin = kmin[order]
       kmax = kmax[order]
       b1 = b1[order]
       b2 = b2[order]
       starts = np.concatenate(([0], np.nonzero((kmin[1:] != kmin[:-1]) | (kmax[1:] != kmax[:-1]))[0] + 1))
       group_id = np.searchsorted(starts, np.arange(len(order)), side="right") - 1
-      m.nxn_geom_pair_body = np.stack((b1[starts][group_id], b2[starts][group_id]), axis=1).astype(np.int32)
+      m.nxn_body_list = np.stack((b1[starts][group_id], b2[starts][group_id]), axis=1).astype(np.int32)
       m.nxn_treepair_body = np.stack((b1[starts], b2[starts]), axis=1).astype(np.int32)
       m.nxn_treepair_adr = np.append(starts, len(order)).astype(np.int32)
     else:
-      m.nxn_geom_pair_body = np.stack((b1, b2), axis=1).astype(np.int32)
+      m.nxn_body_list = np.stack((b1, b2), axis=1).astype(np.int32)
       m.nxn_treepair_body = np.empty((0, 2), dtype=np.int32)
       m.nxn_treepair_adr = np.empty((0,), dtype=np.int32)
   else:
-    m.nxn_geom_pair_body = np.empty((0, 2), dtype=np.int32)
+    m.nxn_body_list = np.empty((0, 2), dtype=np.int32)
     m.nxn_treepair_body = np.empty((0, 2), dtype=np.int32)
     m.nxn_treepair_adr = np.empty((0,), dtype=np.int32)
-
-  m.geom_pair_type_count = _geom_pair_type_count(mjm, m.nxn_geom_pair_filtered)
 
   # hull vertices in convex graph order, so the support hill climb reads a neighbor by its graph id
   m.mesh_graphvert = np.zeros_like(mjm.mesh_vert)
@@ -2356,8 +2367,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_pairid_dense": len(m.nxn_pairid_dense),
       "nnxn_contact_mask": len(m.nxn_contact_mask),
-      "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
-      "nnxn_geom_pair_body": len(m.nxn_geom_pair_body),
+      "nnxn_rowadr": len(m.nxn_rowadr),
+      "nnxn_geom_pair_filtered": len(m.nxn_geom_list),
+      "nnxn_geom_pair_body": len(m.nxn_body_list),
       "nnxn_treepair": len(m.nxn_treepair_body),
       "nnxn_treepair_adr": len(m.nxn_treepair_adr),
       "neq_connect": len(m.eq_connect_adr),
@@ -3089,6 +3101,26 @@ def _body_isdofancestor(mjm: mujoco.MjModel) -> np.ndarray:
 _PAIR_CHUNK = 65536
 
 
+def _nxn_mask_stats(mjm: mujoco.MjModel, mask: np.ndarray) -> tuple[np.ndarray, tuple[int, ...]]:
+  """Count active geom types and record each row's offset without listing the pairs."""
+  ntype = len(types.GeomType)
+  types_by_row = np.zeros((ntype, ntype), dtype=np.int64)
+  rowadr = np.empty(mjm.ngeom - 1, dtype=np.int32)
+  offset = start = 0
+  for i, t in enumerate(mjm.geom_type[:-1]):
+    end = start + mjm.ngeom - i - 1
+    cols = mjm.geom_type[i + 1 :][mask[start:end]]
+    types_by_row[t] += np.bincount(cols, minlength=ntype)
+    rowadr[i] = offset
+    offset += len(cols)
+    start = end
+
+  counts = np.zeros(ntype * (ntype + 1) // 2, dtype=np.int64)
+  for i, j in zip(*np.nonzero(types_by_row)):
+    counts[math.upper_trid_index(ntype, i, j)] += types_by_row[i, j]
+  return rowadr, tuple(counts)
+
+
 def _geom_pair_type_count(mjm: mujoco.MjModel, pairs: np.ndarray) -> tuple[int, ...]:
   """Count selected pairs by their unordered pair of geom types."""
   ntype = len(types.GeomType)
@@ -3285,29 +3317,53 @@ def _independent_contact_width(mjm: mujoco.MjModel, depth: np.ndarray) -> int | 
   return width
 
 
-def _rigid_contact_width(mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray] | None) -> int:
+def _contact_geom_chunks(mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray] | np.ndarray | None):
+  """Yield eligible geom IDs in bounded chunks, even for a dense collision mask."""
+  if isinstance(nxn_pair, tuple):
+    pairs, pairid = nxn_pair
+    for i in range(0, len(pairs), _PAIR_CHUNK):
+      selected = pairid[i : i + _PAIR_CHUNK] > -2
+      yield pairs[i : i + _PAIR_CHUNK][selected].T
+    return
+
+  mask = nxn_pair
+  if mask is None:
+    mask = _contact_pairs(mjm, not mjm.npair)
+    if mjm.npair:
+      mask = mask > -2
+  end = np.cumsum(np.arange(mjm.ngeom - 1, 0, -1, dtype=np.int64))
+  for i in range(0, len(mask), _PAIR_CHUNK):
+    ids = np.flatnonzero(mask[i : i + _PAIR_CHUNK]) + i
+    row = np.searchsorted(end, ids, side="right")
+    yield row, mjm.ngeom + ids - end[row]
+
+
+def _rigid_contact_width(mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray] | np.ndarray | None) -> int:
   """Count the DOFs that move at least one body of a colliding pair."""
   depth = mjm.body_dofnum.copy()
   for body, parent in enumerate(mjm.body_parentid[1:], 1):
     depth[body] += depth[parent]
 
-  if nxn_pair is None:
+  if not isinstance(nxn_pair, tuple):
     width = _independent_contact_width(mjm, depth)
     if width is not None:
       return width
-    nxn_pair = _nxn_pairid_contact(mjm)
 
-  pairs, pairid = nxn_pair
-  geom1, geom2 = pairs.T
-  contact = pairid > -2
-  a = mjm.geom_bodyid[geom1[contact]]
-  b = mjm.geom_bodyid[geom2[contact]]
+  width = 0
+  bound = min(mjm.nv, 2 * int(depth.max()))
+  for g1, g2 in _contact_geom_chunks(mjm, nxn_pair):
+    width = max(width, _body_pair_width(mjm, depth, mjm.geom_bodyid[g1], mjm.geom_bodyid[g2]))
+    if width == bound:
+      break
+  return width
+
+
+def _body_pair_width(mjm: mujoco.MjModel, depth: np.ndarray, a: np.ndarray, b: np.ndarray) -> int:
+  """Find the largest chain union in one batch of body pairs."""
   total = depth[a] + depth[b]
   shared = mjm.body_treeid[a] == mjm.body_treeid[b]
   # A union contains each chain. For different trees it contains their sum.
   width = int(max(depth[a].max(initial=0), depth[b].max(initial=0), total.max(where=~shared, initial=0)))
-  if width == mjm.nv:
-    return width
 
   # Only shared trees that can still improve the maximum need a common ancestor.
   # Parents precede children, so advancing the larger body id finds the LCA.
@@ -3325,13 +3381,13 @@ def _rigid_contact_width(mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.nda
 
 def _calculate_max_contact_nnz(
   mjm: mujoco.MjModel,
-  nxn_pair: tuple[np.ndarray, np.ndarray] | None = None,
+  nxn_pair: tuple[np.ndarray, np.ndarray] | np.ndarray | None = None,
 ) -> int:
   """Returns the maximum number of non-zeros for a single contact constraint.
 
   Args:
     mjm: The model containing kinematic and dynamic information (host).
-    nxn_pair: The result of `_nxn_pairid_contact`, if the caller already has it.
+    nxn_pair: Contact pairs and IDs, or a boolean eligibility mask, if available.
   """
   max_contact_nnz = _rigid_contact_width(mjm, nxn_pair)
 
@@ -3453,12 +3509,12 @@ def _efc_rownnz(mjm: mujoco.MjModel) -> list[tuple[int, int]]:
   return rows
 
 
-def _max_efc_J_rownnz(mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray]) -> int:
+def _max_efc_J_rownnz(mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray] | np.ndarray | None) -> int:
   """Returns an upper bound on the number of non-zeros in one constraint Jacobian row.
 
   Args:
     mjm: The model containing kinematic and dynamic information (host).
-    nxn_pair: The result of `_nxn_pairid_contact`.
+    nxn_pair: Contact pairs and IDs, or a boolean eligibility mask, if available.
   """
   if mjm.nflex:
     # the flex contact estimate samples one cell of an interpolated flex, so it is not a bound

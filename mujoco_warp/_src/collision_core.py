@@ -92,6 +92,27 @@ def lookup_pairid(dense: wp.array[wp.vec2i], bits: wp.array[wp.uint8], idx: int)
 
 
 @wp.kernel(enable_backward=False)
+def _expand_nxn(
+  # Model:
+  ngeom: int,
+  geom_bodyid: wp.array[int],
+  nxn_contact_mask: wp.array[wp.uint8],
+  nxn_rowadr: wp.array[int],
+  # Out:
+  geoms_out: wp.array[wp.vec2i],
+  bodies_out: wp.array[wp.vec2i],
+):
+  i = wp.tid()
+  start = int((wp.int64(i) * wp.int64(2 * ngeom - i - 1)) // wp.int64(2))
+  offset = int(nxn_rowadr[i])
+  for j in range(i + 1, ngeom):
+    if packed_pairid(nxn_contact_mask, start + j - i - 1)[0] == -1:
+      geoms_out[offset] = wp.vec2i(i, j)
+      bodies_out[offset] = wp.vec2i(geom_bodyid[i], geom_bodyid[j])
+      offset += 1
+
+
+@wp.kernel(enable_backward=False)
 def _expand_pairids(bits: wp.array[wp.uint8], out: wp.array[wp.vec2i]):
   idx = wp.tid()
   out[idx] = packed_pairid(bits, idx)

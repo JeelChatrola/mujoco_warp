@@ -1877,14 +1877,14 @@ class Model:
     jnt_limited_slide_hinge_adr: limited/slide/hinge jntadr
     jnt_limited_ball_adr: limited/ball jntadr
     body_isdofancestor: precomputed mask of which DOFs affect each body
-    nxn_geom_pair_filtered: valid collision pair geom ids
-                            [-1, ngeom - 1]
+    nxn_geom_list: eligible geom IDs for eager NxN broadphase
     nxn_pairid_dense: contact and collision sensor IDs, empty for packed eligibility masks
     nxn_contact_mask: one eligibility bit per geom pair, empty for dense IDs
-    nxn_pairid_filtered: active subset of nxn_pairid
-    nxn_geom_pair_body: representative body pair per filtered geom pair for sleep culling
+    nxn_rowadr: output offset per row for deferred NxN pairs
+    nxn_pairid_list: contact and sensor IDs for eager NxN broadphase
+    nxn_body_list: representative body pair per filtered geom pair for sleep culling
     nxn_treepair_body: representative body pair per sleep tree-pair group
-    nxn_treepair_adr: start offsets into nxn_geom_pair_filtered per tree-pair group
+    nxn_treepair_adr: start offsets into nxn_geom_list per tree-pair group
     geom_pair_type_count: count of max number of each
                           potential collision
     geom_plugin_index: geom index in plugin array            (ngeom,)
@@ -2536,11 +2536,12 @@ class Model:
   jnt_limited_slide_hinge_adr: array("njnt_limited_slide_hinge", int)
   jnt_limited_ball_adr: array("njnt_limited_ball", int)
   body_isdofancestor: array("nbody", "nv_pad", int)
-  nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
+  nxn_geom_list: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_pairid_dense: array("nnxn_pairid_dense", wp.vec2i)
   nxn_contact_mask: array("nnxn_contact_mask", wp.uint8)
-  nxn_pairid_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
-  nxn_geom_pair_body: array("nnxn_geom_pair_body", wp.vec2i)
+  nxn_rowadr: array("nnxn_rowadr", int)
+  nxn_pairid_list: array("nnxn_geom_pair_filtered", wp.vec2i)
+  nxn_body_list: array("nnxn_geom_pair_body", wp.vec2i)
   nxn_treepair_body: array("nnxn_treepair", wp.vec2i)
   nxn_treepair_adr: array("nnxn_treepair_adr", int)
   geom_pair_type_count: tuple[int, ...]
@@ -2677,11 +2678,45 @@ class Model:
   flex_vert_rodelem: array("nflexvert", int)
 
   @cached_property
+  def _nxn_tables(self) -> tuple[wp.array, wp.array, wp.array]:
+    """Expand deferred sweep candidates on device when NxN is requested."""
+    from mujoco_warp._src import collision_core
+
+    count = int(sum(self.geom_pair_type_count))
+    device = self.nxn_rowadr.device
+    geoms = wp.empty(count, dtype=wp.vec2i, device=device)
+    bodies = wp.empty_like(geoms)
+    ids = wp.full(count, wp.vec2i(-1, -1), dtype=wp.vec2i, device=device)
+    wp.launch(
+      collision_core._expand_nxn,
+      dim=self.ngeom - 1,
+      inputs=[self.ngeom, self.geom_bodyid, self.nxn_contact_mask, self.nxn_rowadr],
+      outputs=[geoms, bodies],
+      device=device,
+    )
+    return geoms, ids, bodies
+
+  @property
+  def nxn_geom_pair_filtered(self) -> wp.array:
+    """Eligible geom pairs in upper-triangle or sleep order."""
+    return self._nxn_tables[0] if self.nxn_rowadr.size else self.nxn_geom_list
+
+  @property
+  def nxn_pairid_filtered(self) -> wp.array:
+    """Contact and sensor IDs for eligible geom pairs."""
+    return self._nxn_tables[1] if self.nxn_rowadr.size else self.nxn_pairid_list
+
+  @property
+  def nxn_geom_pair_body(self) -> wp.array:
+    """Representative bodies for eligible geom pairs."""
+    return self._nxn_tables[2] if self.nxn_rowadr.size else self.nxn_body_list
+
+  @cached_property
   def nxn_geom_pair(self) -> wp.array:
     """Materialize the full upper triangle only for callers requesting it."""
     from mujoco_warp._src import io
 
-    return wp.array(io._geom_pairs(self.ngeom), dtype=wp.vec2i, device=self.nxn_geom_pair_filtered.device)
+    return wp.array(io._geom_pairs(self.ngeom), dtype=wp.vec2i, device=self.nxn_contact_mask.device)
 
   @cached_property
   def nxn_pairid(self) -> wp.array:
