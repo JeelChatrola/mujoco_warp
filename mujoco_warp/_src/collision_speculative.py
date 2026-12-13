@@ -534,6 +534,7 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
             size3,
             pnt,
             seg_dir,
+            max_ray_dist,
           )
         else:
           ray_dist, _ray_n = ray_geom(gpos, gmat, size3, pnt, seg_dir, g3_type)
