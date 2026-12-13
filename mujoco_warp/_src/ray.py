@@ -731,6 +731,132 @@ def ray_hfield(
   return x, normal_local
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _mesh_ray_leaves(
+  # Model:
+  bvh_child: wp.array[wp.vec2i],
+  bvh_nodeid: wp.array[int],
+  mesh_vertadr: wp.array[int],
+  mesh_faceadr: wp.array[int],
+  mesh_vert: wp.array[wp.vec3],
+  mesh_face: wp.array[wp.vec3i],
+  # In:
+  first: int,
+  # Out:
+  bounds_out: wp.array2d[wp.vec3],
+  escape_out: wp.array[int],
+):
+  """Compute leaf extents and threaded traversal links from the native preorder topology."""
+  node = first + wp.tid()
+  # Each complete binary tree with N triangles occupies 2*N - 1 nodes.
+  lo, hi = int(0), mesh_faceadr.shape[0]
+  while lo + 1 < hi:
+    mid = (lo + hi) // 2
+    if first + (2 * mesh_faceadr[mid] - mid) <= node:
+      lo = mid
+    else:
+      hi = mid
+  root = first + (2 * mesh_faceadr[lo] - lo)
+  if hi < mesh_faceadr.shape[0]:
+    limit = first + (2 * mesh_faceadr[hi] - hi)
+  else:
+    limit = first + (2 * mesh_face.shape[0] - hi)
+
+  # The rightmost leaf ends this subtree. Negative ends denote tree boundaries.
+  last = node
+  while bvh_nodeid[last] < 0:
+    last = root + bvh_child[last][1]
+  end = last + 1
+  escape_out[node] = -end if end == limit else end
+
+  faceid = bvh_nodeid[node]
+  if faceid >= 0:
+    face = mesh_face[mesh_faceadr[lo] + faceid]
+    start = mesh_vertadr[lo]
+    a = mesh_vert[start + face[0]]
+    b = mesh_vert[start + face[1]]
+    c = mesh_vert[start + face[2]]
+    bounds_out[node, 0] = wp.min(a, wp.min(b, c))
+    bounds_out[node, 1] = wp.max(a, wp.max(b, c))
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _mesh_ray_subtrees(
+  # In:
+  first: int,
+  span: int,
+  next_span: int,
+  escape_in: wp.array[int],
+  # Out:
+  bounds_out: wp.array2d[wp.vec3],
+):
+  """Merge complete smaller subtrees. Reads and writes in a pass have disjoint sizes."""
+  node = first + wp.tid()
+  end = wp.abs(escape_in[node])
+  if end - node <= span or end - node > next_span:
+    return
+  lo, hi = wp.vec3(wp.inf), wp.vec3(-wp.inf)
+  child = node + 1
+  while child < end:
+    stop = wp.abs(escape_in[child])
+    if stop - child <= span:
+      lo = wp.min(lo, bounds_out[child, 0])
+      hi = wp.max(hi, bounds_out[child, 1])
+      child = stop
+    else:
+      child += 1
+  bounds_out[node, 0] = lo
+  bounds_out[node, 1] = hi
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _mesh_ray_centers(
+  # In:
+  first: int,
+  # Out:
+  bounds_out: wp.array2d[wp.vec3],
+  escape_out: wp.array[int],
+):
+  node = first + wp.tid()
+  lo = bounds_out[node, 0]
+  hi = bounds_out[node, 1]
+  center = lo * 0.5 + hi * 0.5
+  bounds_out[node, 0] = center
+  bounds_out[node, 1] = wp.max(hi - center, center - lo)
+  if escape_out[node] < 0:
+    escape_out[node] = -1
+
+
+def mesh_ray_tables(m: Model):
+  """Build large optional mesh ray tables once, without a host copy or device synchronization."""
+  if m.bvh_next.size or not m.nmesh or not m.nbvhstatic:
+    return m.bvh_aabb, m.bvh_next
+
+  device = m.bvh_next.device
+  count = 2 * m.nmeshface - m.nmesh
+  first = m.nbvhstatic - count
+  bounds = wp.zeros((m.nbvhstatic, 2), dtype=wp.vec3, device=device)
+  escape = wp.full(m.nbvhstatic, -1, dtype=int, device=device)
+  wp.launch(
+    _mesh_ray_leaves,
+    dim=count,
+    inputs=[m.bvh_child, m.bvh_nodeid, m.mesh_vertadr, m.mesh_faceadr, m.mesh_vert, m.mesh_face, first],
+    outputs=[bounds, escape],
+    device=device,
+  )
+  span = 1
+  while span < count:
+    next_span = min(count, span * 16)
+    wp.launch(_mesh_ray_subtrees, dim=count, inputs=[first, span, next_span, escape], outputs=[bounds], device=device)
+    span = next_span
+  wp.launch(_mesh_ray_centers, dim=count, inputs=[first], outputs=[bounds, escape], device=device)
+  # On first use inside a graph the buffers belong to that graph. Only keep
+  # eager allocations on the model, which may outlive the graph.
+  if not device.is_cuda or not device.stream.is_capturing:
+    m.bvh_aabb, m.bvh_next = bounds, escape
+  return bounds, escape
+
+
 @wp.func
 def ray_mesh(
   # Model:
@@ -1436,6 +1562,7 @@ def rays(
   mask_id_in = mask_id if mask_id is not None else wp.empty(0, dtype=int)
   # TODO: Investigate building rc if none and removing the non-accelerated path
   if rc is None:
+    bounds, escape = mesh_ray_tables(m)
     # For large batches, neighboring rays share a warp and visit the same geom together.
     # For small batches, spread each ray over a whole block to expose parallelism.
     # More geoms per ray require more independent rays to cover the serial scan.
@@ -1450,7 +1577,7 @@ def rays(
         m.body_weldid,
         m.bvh_child,
         m.bvh_nodeid,
-        m.bvh_aabb,
+        bounds,
         m.geom_type,
         m.geom_bodyid,
         m.geom_dataid,
@@ -1469,7 +1596,7 @@ def rays(
         m.hfield_adr,
         m.hfield_data,
         m.mat_rgba,
-        m.bvh_next,
+        escape,
         d.geom_xpos,
         d.geom_xquat,
         num_threads,
