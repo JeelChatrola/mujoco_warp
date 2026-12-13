@@ -3653,181 +3653,333 @@ def com_vel(m: Model, d: Data):
   )
 
 
-@cache_kernel
-def _transmission(deterministic: bool = False):
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+@wp.kernel(module="unique", enable_backward=False)
+def _transmission(
+  # Model:
+  nv: int,
+  body_parentid: wp.array[int],
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  jnt_type: wp.array[int],
+  jnt_qposadr: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  dof_bodyid: wp.array[int],
+  dof_parentid: wp.array[int],
+  site_bodyid: wp.array[int],
+  ten_J_rownnz: wp.array[int],
+  ten_J_rowadr: wp.array[int],
+  ten_J_colind: wp.array[int],
+  actuator_trntype: wp.array[int],
+  actuator_moment_range: wp.array[wp.vec2i],
+  actuator_trnid: wp.array[wp.vec2i],
+  actuator_cranklength: wp.array2d[float],
+  actuator_gear: wp.array2d[wp.spatial_vector],
+  body_isdofancestor: wp.array2d[int],
+  # Data in:
+  qpos_in: wp.array2d[float],
+  site_xpos_in: wp.array2d[wp.vec3],
+  site_xquat_in: wp.array2d[wp.quat],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  ten_J_in: wp.array2d[float],
+  ten_length_in: wp.array2d[float],
+  # Data out:
+  actuator_length_out: wp.array2d[float],
+  moment_rownnz_out: wp.array2d[int],
+  moment_rowadr_out: wp.array2d[int],
+  moment_colind_out: wp.array2d[int],
+  actuator_moment_out: wp.array2d[float],
+):
+  worldid, actid = wp.tid()
+  span = actuator_moment_range[actid]
+  rowadr = span[0]
+  ndof = span[1]
+  moment_rowadr_out[worldid, actid] = rowadr
+  moment_rownnz_out[worldid, actid] = ndof
+  trntype = actuator_trntype[actid]
+  actuator_gear_id = worldid % actuator_gear.shape[0]
+  gear = actuator_gear[actuator_gear_id, actid]
+  if trntype == TrnType.JOINT or trntype == TrnType.JOINTINPARENT:
+    qpos = qpos_in[worldid]
+    jntid = actuator_trnid[actid][0]
+    jnt_typ = jnt_type[jntid]
+    qadr = jnt_qposadr[jntid]
+    vadr = jnt_dofadr[jntid]
+    if jnt_typ == JointType.FREE:
+      moment_colind_out[worldid, rowadr + 0] = vadr + 0
+      moment_colind_out[worldid, rowadr + 1] = vadr + 1
+      moment_colind_out[worldid, rowadr + 2] = vadr + 2
+      moment_colind_out[worldid, rowadr + 3] = vadr + 3
+      moment_colind_out[worldid, rowadr + 4] = vadr + 4
+      moment_colind_out[worldid, rowadr + 5] = vadr + 5
+      actuator_length_out[worldid, actid] = 0.0
+      if trntype == TrnType.JOINTINPARENT:
+        quat = wp.normalize(wp.quat(qpos[qadr + 3], qpos[qadr + 4], qpos[qadr + 5], qpos[qadr + 6]))
+        quat_neg = math.quat_inv(quat)
+        gearaxis = math.rot_vec_quat(wp.spatial_bottom(gear), quat_neg)
+        actuator_moment_out[worldid, rowadr + 0] = gear[0]
+        actuator_moment_out[worldid, rowadr + 1] = gear[1]
+        actuator_moment_out[worldid, rowadr + 2] = gear[2]
+        actuator_moment_out[worldid, rowadr + 3] = gearaxis[0]
+        actuator_moment_out[worldid, rowadr + 4] = gearaxis[1]
+        actuator_moment_out[worldid, rowadr + 5] = gearaxis[2]
+      else:
+        actuator_moment_out[worldid, rowadr + 0] = gear[0]
+        actuator_moment_out[worldid, rowadr + 1] = gear[1]
+        actuator_moment_out[worldid, rowadr + 2] = gear[2]
+        actuator_moment_out[worldid, rowadr + 3] = gear[3]
+        actuator_moment_out[worldid, rowadr + 4] = gear[4]
+        actuator_moment_out[worldid, rowadr + 5] = gear[5]
+    elif jnt_typ == JointType.BALL:
+      q = wp.quat(qpos[qadr + 0], qpos[qadr + 1], qpos[qadr + 2], qpos[qadr + 3])
+      q = wp.normalize(q)
+      axis_angle = math.quat_to_vel(q)
+      gearaxis = wp.spatial_top(gear)  # [:3]
+      if trntype == TrnType.JOINTINPARENT:
+        quat_neg = math.quat_inv(q)
+        gearaxis = math.rot_vec_quat(gearaxis, quat_neg)
+      actuator_length_out[worldid, actid] = wp.dot(axis_angle, gearaxis)
 
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
-    # Model:
-    nv: int,
-    body_parentid: wp.array[int],
-    body_rootid: wp.array[int],
-    body_weldid: wp.array[int],
-    body_dofnum: wp.array[int],
-    body_dofadr: wp.array[int],
-    jnt_type: wp.array[int],
-    jnt_qposadr: wp.array[int],
-    jnt_dofadr: wp.array[int],
-    dof_bodyid: wp.array[int],
-    dof_parentid: wp.array[int],
-    site_bodyid: wp.array[int],
-    ten_J_rownnz: wp.array[int],
-    ten_J_rowadr: wp.array[int],
-    ten_J_colind: wp.array[int],
-    actuator_trntype: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
-    actuator_cranklength: wp.array2d[float],
-    actuator_gear: wp.array2d[wp.spatial_vector],
-    body_isdofancestor: wp.array2d[int],
-    # Data in:
-    qpos_in: wp.array2d[float],
-    site_xpos_in: wp.array2d[wp.vec3],
-    site_xquat_in: wp.array2d[wp.quat],
-    subtree_com_in: wp.array2d[wp.vec3],
-    cdof_in: wp.array2d[wp.spatial_vector],
-    ten_J_in: wp.array2d[float],
-    ten_length_in: wp.array2d[float],
-    # In:
-    moment_nnz: wp.array[int],
-    # Data out:
-    actuator_length_out: wp.array2d[float],
-    moment_rownnz_out: wp.array2d[int],
-    moment_rowadr_out: wp.array2d[int],
-    moment_colind_out: wp.array2d[int],
-    actuator_moment_out: wp.array2d[float],
-  ):
-    worldid, actid = wp.tid()
-    trntype = actuator_trntype[actid]
-    actuator_gear_id = worldid % actuator_gear.shape[0]
+      for i in range(3):
+        sparseid = rowadr + i
+        moment_colind_out[worldid, sparseid] = vadr + i
+        actuator_moment_out[worldid, sparseid] = gearaxis[i]
+    elif jnt_typ == JointType.SLIDE or jnt_typ == JointType.HINGE:
+      actuator_length_out[worldid, actid] = qpos[qadr] * gear[0]
+
+      moment_colind_out[worldid, rowadr] = vadr
+      actuator_moment_out[worldid, rowadr] = gear[0]
+    else:
+      wp.printf("unrecognized joint type")
+  elif trntype == TrnType.SLIDERCRANK:
+    # get data
+    trnid = actuator_trnid[actid]
+    id = trnid[0]
+    idslider = trnid[1]
+    gear0 = gear[0]
+    rod = actuator_cranklength[worldid % actuator_cranklength.shape[0], actid]
+    site_xmat = math.quat_to_mat(site_xquat_in[worldid, idslider])
+    axis = wp.vec3(site_xmat[0, 2], site_xmat[1, 2], site_xmat[2, 2])
+    site_xpos_id = site_xpos_in[worldid, id]
+    site_xpos_idslider = site_xpos_in[worldid, idslider]
+    vec = site_xpos_id - site_xpos_idslider
+
+    # compute length and determinant
+    #  length = a' * v - sqrt(det);  det = (a' * v)^2 + r^2 - v' * v
+    av = wp.dot(vec, axis)
+    det = av * av + rod * rod - wp.dot(vec, vec)
+    ok = 1
+    if det <= 0.0:
+      ok = 0
+      sdet = 0.0
+      length = av
+    else:
+      sdet = wp.sqrt(det)
+      length = av - sdet
+
+    actuator_length_out[worldid, actid] = length * gear0
+
+    # compute derivatives of length w.r.t. vec and axis
+    if ok == 1:
+      scale = 1.0 - math.safe_div(av, sdet)
+      dldv = axis * scale + math.safe_div(vec, sdet)
+      dlda = vec * scale
+    else:
+      dldv = axis
+      dlda = vec
+
+    # Start the DOF traversal at the last joint of each welded body.
+    b1 = body_weldid[site_bodyid[id]]
+    b2 = body_weldid[site_bodyid[idslider]]
+    da1_init = int(-1)
+    da2_init = int(-1)
+    if b1 > 0:
+      da1_init = body_dofadr[b1] + body_dofnum[b1] - 1
+    if b2 > 0:
+      da2_init = body_dofadr[b2] + body_dofnum[b2] - 1
+
+    # traverse dofs
+    da1 = da1_init
+    da2 = da2_init
+
+    ptr = ndof - 1
+    while da1 >= 0 or da2 >= 0:
+      da = wp.max(da1, da2)
+
+      # get Jacobians of axis(jacA) and vec(jac)
+      jacp, jacr = support.jac_dof(
+        body_parentid,
+        body_rootid,
+        dof_bodyid,
+        body_isdofancestor,
+        subtree_com_in,
+        cdof_in,
+        site_xpos_idslider,
+        site_bodyid[idslider],
+        da,
+        worldid,
+      )
+      jacS = jacp
+      jacA = wp.cross(jacr, axis)
+      jac, _ = support.jac_dof(
+        body_parentid,
+        body_rootid,
+        dof_bodyid,
+        body_isdofancestor,
+        subtree_com_in,
+        cdof_in,
+        site_xpos_id,
+        site_bodyid[id],
+        da,
+        worldid,
+      )
+      jac -= jacS
+
+      # apply the chain rule
+      moment = wp.dot(dlda, jacA) + wp.dot(dldv, jac)
+      sparseid = rowadr + ptr
+      moment_colind_out[worldid, sparseid] = da
+      actuator_moment_out[worldid, sparseid] = moment * gear0
+      ptr -= 1
+
+      if da1 == da:
+        da1 = dof_parentid[da1]
+      if da2 == da:
+        da2 = dof_parentid[da2]
+  elif trntype == TrnType.TENDON:
+    tenid = actuator_trnid[actid][0]
+
+    gear0 = gear[0]
+    actuator_length_out[worldid, actid] = ten_length_in[worldid, tenid] * gear0
+
+    rownnz_ten = ten_J_rownnz[tenid]
+    rowadr_ten = ten_J_rowadr[tenid]
+
+    for k in range(rownnz_ten):
+      sparseid_ten = rowadr_ten + k
+      sparseid_mom = rowadr + k
+      moment_colind_out[worldid, sparseid_mom] = ten_J_colind[sparseid_ten]
+      actuator_moment_out[worldid, sparseid_mom] = ten_J_in[worldid, sparseid_ten] * gear0
+  elif trntype == TrnType.BODY:
+    # cannot compute meaningful length, set to zero
+    actuator_length_out[worldid, actid] = 0.0
+
+    # Initialize the dense adhesion row before accumulating contacts.
+    for i in range(nv):
+      sparseid = rowadr + i
+      moment_colind_out[worldid, sparseid] = i
+      actuator_moment_out[worldid, sparseid] = 0.0
+
+    # moment computed by _transmission_body_moment and _transmission_body_moment_scale
+  elif trntype == TrnType.SITE:
+    trnid = actuator_trnid[actid]
+    siteid = trnid[0]
+    refid = trnid[1]
+
     gear = actuator_gear[actuator_gear_id, actid]
-    if trntype == TrnType.JOINT or trntype == TrnType.JOINTINPARENT:
-      qpos = qpos_in[worldid]
-      jntid = actuator_trnid[actid][0]
-      jnt_typ = jnt_type[jntid]
-      qadr = jnt_qposadr[jntid]
-      vadr = jnt_dofadr[jntid]
-      if jnt_typ == JointType.FREE:
-        moment_rownnz_out[worldid, actid] = 6
-        rowadr = wp.atomic_add(moment_nnz, worldid, 6)
-        moment_rowadr_out[worldid, actid] = rowadr
-        moment_colind_out[worldid, rowadr + 0] = vadr + 0
-        moment_colind_out[worldid, rowadr + 1] = vadr + 1
-        moment_colind_out[worldid, rowadr + 2] = vadr + 2
-        moment_colind_out[worldid, rowadr + 3] = vadr + 3
-        moment_colind_out[worldid, rowadr + 4] = vadr + 4
-        moment_colind_out[worldid, rowadr + 5] = vadr + 5
-        actuator_length_out[worldid, actid] = 0.0
-        if trntype == TrnType.JOINTINPARENT:
-          quat = wp.normalize(wp.quat(qpos[qadr + 3], qpos[qadr + 4], qpos[qadr + 5], qpos[qadr + 6]))
-          quat_neg = math.quat_inv(quat)
-          gearaxis = math.rot_vec_quat(wp.spatial_bottom(gear), quat_neg)
-          actuator_moment_out[worldid, rowadr + 0] = gear[0]
-          actuator_moment_out[worldid, rowadr + 1] = gear[1]
-          actuator_moment_out[worldid, rowadr + 2] = gear[2]
-          actuator_moment_out[worldid, rowadr + 3] = gearaxis[0]
-          actuator_moment_out[worldid, rowadr + 4] = gearaxis[1]
-          actuator_moment_out[worldid, rowadr + 5] = gearaxis[2]
-        else:
-          actuator_moment_out[worldid, rowadr + 0] = gear[0]
-          actuator_moment_out[worldid, rowadr + 1] = gear[1]
-          actuator_moment_out[worldid, rowadr + 2] = gear[2]
-          actuator_moment_out[worldid, rowadr + 3] = gear[3]
-          actuator_moment_out[worldid, rowadr + 4] = gear[4]
-          actuator_moment_out[worldid, rowadr + 5] = gear[5]
-      elif jnt_typ == JointType.BALL:
-        q = wp.quat(qpos[qadr + 0], qpos[qadr + 1], qpos[qadr + 2], qpos[qadr + 3])
-        q = wp.normalize(q)
-        axis_angle = math.quat_to_vel(q)
-        gearaxis = wp.spatial_top(gear)  # [:3]
-        if trntype == TrnType.JOINTINPARENT:
-          quat_neg = math.quat_inv(q)
-          gearaxis = math.rot_vec_quat(gearaxis, quat_neg)
-        actuator_length_out[worldid, actid] = wp.dot(axis_angle, gearaxis)
+    gear_translation = wp.spatial_top(gear)
+    gear_rotational = wp.spatial_bottom(gear)
 
-        nnz = 3
-        moment_rownnz_out[worldid, actid] = nnz
-        rowadr = wp.atomic_add(moment_nnz, worldid, nnz)
-        moment_rowadr_out[worldid, actid] = rowadr
+    # reference site undefined
+    if refid == -1:
+      # wrench: gear expressed in global frame
+      site_xmat = math.quat_to_mat(site_xquat_in[worldid, siteid])
+      wrench_translation = site_xmat @ gear_translation
+      wrench_rotation = site_xmat @ gear_rotational
 
-        for i in range(3):
-          sparseid = rowadr + i
-          moment_colind_out[worldid, sparseid] = vadr + i
-          actuator_moment_out[worldid, sparseid] = gearaxis[i]
-      elif jnt_typ == JointType.SLIDE or jnt_typ == JointType.HINGE:
-        actuator_length_out[worldid, actid] = qpos[qadr] * gear[0]
+      # Start the DOF traversal at the last joint of each welded body.
+      b1 = body_weldid[site_bodyid[siteid]]
+      da_init = int(-1)
+      if b1 > 0:
+        da_init = body_dofadr[b1] + body_dofnum[b1] - 1
 
-        nnz = 1
-        moment_rownnz_out[worldid, actid] = nnz
-        rowadr = wp.atomic_add(moment_nnz, worldid, nnz)
-        moment_rowadr_out[worldid, actid] = rowadr
-        moment_colind_out[worldid, rowadr] = vadr
-        actuator_moment_out[worldid, rowadr] = gear[0]
-      else:
-        wp.printf("unrecognized joint type")
-    elif trntype == TrnType.SLIDERCRANK:
-      # get data
-      trnid = actuator_trnid[actid]
-      id = trnid[0]
-      idslider = trnid[1]
-      gear0 = gear[0]
-      rod = actuator_cranklength[worldid % actuator_cranklength.shape[0], actid]
-      site_xmat = math.quat_to_mat(site_xquat_in[worldid, idslider])
-      axis = wp.vec3(site_xmat[0, 2], site_xmat[1, 2], site_xmat[2, 2])
-      site_xpos_id = site_xpos_in[worldid, id]
-      site_xpos_idslider = site_xpos_in[worldid, idslider]
-      vec = site_xpos_id - site_xpos_idslider
+      actuator_length_out[worldid, actid] = 0.0
 
-      # compute length and determinant
-      #  length = a' * v - sqrt(det);  det = (a' * v)^2 + r^2 - v' * v
-      av = wp.dot(vec, axis)
-      det = av * av + rod * rod - wp.dot(vec, vec)
-      ok = 1
-      if det <= 0.0:
-        ok = 0
-        sdet = 0.0
-        length = av
-      else:
-        sdet = wp.sqrt(det)
-        length = av - sdet
+      # traverse dofs
+      da = da_init
+      ptr = ndof - 1
+      while da >= 0:
+        jacp, jacr = support.jac_dof(
+          body_parentid,
+          body_rootid,
+          dof_bodyid,
+          body_isdofancestor,
+          subtree_com_in,
+          cdof_in,
+          site_xpos_in[worldid, siteid],
+          site_bodyid[siteid],
+          da,
+          worldid,
+        )
+        moment = wp.dot(jacp, wrench_translation) + wp.dot(jacr, wrench_rotation)
+        sparseid = rowadr + ptr
+        moment_colind_out[worldid, sparseid] = da
+        actuator_moment_out[worldid, sparseid] = moment
+        ptr -= 1
+        da = dof_parentid[da]
+    # reference site defined
+    else:
+      # initialize last dof address for each body
+      bodyid = site_bodyid[siteid]
+      bodyrefid = site_bodyid[refid]
+      b0 = body_weldid[bodyid]
+      b1 = body_weldid[bodyrefid]
+      dofadr0 = body_dofadr[b0] + body_dofnum[b0] - 1
+      dofadr1 = body_dofadr[b1] + body_dofnum[b1] - 1
 
-      actuator_length_out[worldid, actid] = length * gear0
+      # find common ancestral dof, if any
+      dofadr_common = -1
+      if dofadr0 >= 0 and dofadr1 >= 0:
+        # traverse up the tree until common ancestral dof is found
+        while dofadr0 != dofadr1:
+          if dofadr0 < dofadr1:
+            dofadr1 = dof_parentid[dofadr1]
+          else:
+            dofadr0 = dof_parentid[dofadr0]
 
-      # compute derivatives of length w.r.t. vec and axis
-      if ok == 1:
-        scale = 1.0 - math.safe_div(av, sdet)
-        dldv = axis * scale + math.safe_div(vec, sdet)
-        dlda = vec * scale
-      else:
-        dldv = axis
-        dlda = vec
+          if dofadr0 == -1 or dofadr1 == -1:
+            # reached tree root, no common ancestral dof
+            break
 
-      # count dofs
-      b1 = body_weldid[site_bodyid[id]]
-      b2 = body_weldid[site_bodyid[idslider]]
+        # found common ancestral dof
+        if dofadr0 == dofadr1:
+          dofadr_common = dofadr0
+
+      translational_transmission = not (gear[0] == 0.0 and gear[1] == 0.0 and gear[2] == 0.0)
+      rotational_transmission = not (gear[3] == 0.0 and gear[4] == 0.0 and gear[5] == 0.0)
+
+      site_xpos = site_xpos_in[worldid, siteid]
+      ref_xpos = site_xpos_in[worldid, refid]
+      ref_xquat = site_xquat_in[worldid, refid]
+      ref_xmat = math.quat_to_mat(ref_xquat)
+
+      length = float(0.0)
+
+      if translational_transmission:
+        # vec: site position in reference site frame
+        vec = wp.transpose(ref_xmat) @ (site_xpos - ref_xpos)
+        length += wp.dot(vec, gear_translation)
+
+        wrench_translation = ref_xmat @ gear_translation
+
+      if rotational_transmission:
+        # convert difference to expmap (axis-angle)
+        vec = math.quat_sub(site_xquat_in[worldid, siteid], ref_xquat)
+        length += wp.dot(vec, gear_rotational)
+
+        wrench_rotation = ref_xmat @ gear_rotational
+
+      actuator_length_out[worldid, actid] = length
+
+      # Start the DOF traversal at the last joint of each welded body.
       da1_init = int(-1)
       da2_init = int(-1)
+      if b0 > 0:
+        da1_init = body_dofadr[b0] + body_dofnum[b0] - 1
       if b1 > 0:
-        da1_init = body_dofadr[b1] + body_dofnum[b1] - 1
-      if b2 > 0:
-        da2_init = body_dofadr[b2] + body_dofnum[b2] - 1
-
-      da1 = da1_init
-      da2 = da2_init
-      ndof = int(0)
-      while da1 >= 0 or da2 >= 0:
-        da = wp.max(da1, da2)
-        ndof += 1
-        if da1 == da:
-          da1 = dof_parentid[da1]
-        if da2 == da:
-          da2 = dof_parentid[da2]
-
-      moment_rownnz_out[worldid, actid] = ndof
-      rowadr = wp.atomic_add(moment_nnz, worldid, ndof)
-      moment_rowadr_out[worldid, actid] = rowadr
+        da2_init = body_dofadr[b1] + body_dofnum[b1] - 1
 
       # traverse dofs
       da1 = da1_init
@@ -3836,8 +3988,9 @@ def _transmission(deterministic: bool = False):
       ptr = ndof - 1
       while da1 >= 0 or da2 >= 0:
         da = wp.max(da1, da2)
+        if da1 == da and da2 == da:
+          break
 
-        # get Jacobians of axis(jacA) and vec(jac)
         jacp, jacr = support.jac_dof(
           body_parentid,
           body_rootid,
@@ -3845,258 +3998,41 @@ def _transmission(deterministic: bool = False):
           body_isdofancestor,
           subtree_com_in,
           cdof_in,
-          site_xpos_idslider,
-          site_bodyid[idslider],
+          site_xpos,
+          site_bodyid[siteid],
           da,
           worldid,
         )
-        jacS = jacp
-        jacA = wp.cross(jacr, axis)
-        jac, _ = support.jac_dof(
+        jacpref, jacrref = support.jac_dof(
           body_parentid,
           body_rootid,
           dof_bodyid,
           body_isdofancestor,
           subtree_com_in,
           cdof_in,
-          site_xpos_id,
-          site_bodyid[id],
+          ref_xpos,
+          site_bodyid[refid],
           da,
           worldid,
         )
-        jac -= jacS
 
-        # apply the chain rule
-        moment = wp.dot(dlda, jacA) + wp.dot(dldv, jac)
+        moment = float(0.0)
+        if translational_transmission:
+          moment += wp.dot(jacp - jacpref, wrench_translation)
+        if rotational_transmission:
+          moment += wp.dot(jacr - jacrref, wrench_rotation)
+
         sparseid = rowadr + ptr
         moment_colind_out[worldid, sparseid] = da
-        actuator_moment_out[worldid, sparseid] = moment * gear0
+        actuator_moment_out[worldid, sparseid] = moment
         ptr -= 1
 
         if da1 == da:
           da1 = dof_parentid[da1]
         if da2 == da:
           da2 = dof_parentid[da2]
-    elif trntype == TrnType.TENDON:
-      tenid = actuator_trnid[actid][0]
-
-      gear0 = gear[0]
-      actuator_length_out[worldid, actid] = ten_length_in[worldid, tenid] * gear0
-
-      rownnz_ten = ten_J_rownnz[tenid]
-      rowadr_ten = ten_J_rowadr[tenid]
-
-      rowadr_mom = wp.atomic_add(moment_nnz, worldid, rownnz_ten)
-      moment_rownnz_out[worldid, actid] = rownnz_ten
-      moment_rowadr_out[worldid, actid] = rowadr_mom
-
-      for k in range(rownnz_ten):
-        sparseid_ten = rowadr_ten + k
-        sparseid_mom = rowadr_mom + k
-        moment_colind_out[worldid, sparseid_mom] = ten_J_colind[sparseid_ten]
-        actuator_moment_out[worldid, sparseid_mom] = ten_J_in[worldid, sparseid_ten] * gear0
-    elif trntype == TrnType.BODY:
-      # cannot compute meaningful length, set to zero
-      actuator_length_out[worldid, actid] = 0.0
-
-      # initialize moment
-      rowadr = wp.atomic_add(moment_nnz, worldid, nv)
-      moment_rownnz_out[worldid, actid] = nv
-      moment_rowadr_out[worldid, actid] = rowadr
-      for i in range(nv):
-        sparseid = rowadr + i
-        moment_colind_out[worldid, sparseid] = i
-        actuator_moment_out[worldid, sparseid] = 0.0
-
-      # moment computed by _transmission_body_moment and _transmission_body_moment_scale
-    elif trntype == TrnType.SITE:
-      trnid = actuator_trnid[actid]
-      siteid = trnid[0]
-      refid = trnid[1]
-
-      gear = actuator_gear[actuator_gear_id, actid]
-      gear_translation = wp.spatial_top(gear)
-      gear_rotational = wp.spatial_bottom(gear)
-
-      # reference site undefined
-      if refid == -1:
-        # wrench: gear expressed in global frame
-        site_xmat = math.quat_to_mat(site_xquat_in[worldid, siteid])
-        wrench_translation = site_xmat @ gear_translation
-        wrench_rotation = site_xmat @ gear_rotational
-
-        # count dofs
-        b1 = body_weldid[site_bodyid[siteid]]
-        da_init = int(-1)
-        if b1 > 0:
-          da_init = body_dofadr[b1] + body_dofnum[b1] - 1
-
-        da = da_init
-        ndof = int(0)
-        while da >= 0:
-          ndof += 1
-          da = dof_parentid[da]
-
-        moment_rownnz_out[worldid, actid] = ndof
-        rowadr = wp.atomic_add(moment_nnz, worldid, ndof)
-        moment_rowadr_out[worldid, actid] = rowadr
-        actuator_length_out[worldid, actid] = 0.0
-
-        # traverse dofs
-        da = da_init
-        ptr = ndof - 1
-        while da >= 0:
-          jacp, jacr = support.jac_dof(
-            body_parentid,
-            body_rootid,
-            dof_bodyid,
-            body_isdofancestor,
-            subtree_com_in,
-            cdof_in,
-            site_xpos_in[worldid, siteid],
-            site_bodyid[siteid],
-            da,
-            worldid,
-          )
-          moment = wp.dot(jacp, wrench_translation) + wp.dot(jacr, wrench_rotation)
-          sparseid = rowadr + ptr
-          moment_colind_out[worldid, sparseid] = da
-          actuator_moment_out[worldid, sparseid] = moment
-          ptr -= 1
-          da = dof_parentid[da]
-      # reference site defined
-      else:
-        # initialize last dof address for each body
-        bodyid = site_bodyid[siteid]
-        bodyrefid = site_bodyid[refid]
-        b0 = body_weldid[bodyid]
-        b1 = body_weldid[bodyrefid]
-        dofadr0 = body_dofadr[b0] + body_dofnum[b0] - 1
-        dofadr1 = body_dofadr[b1] + body_dofnum[b1] - 1
-
-        # find common ancestral dof, if any
-        dofadr_common = -1
-        if dofadr0 >= 0 and dofadr1 >= 0:
-          # traverse up the tree until common ancestral dof is found
-          while dofadr0 != dofadr1:
-            if dofadr0 < dofadr1:
-              dofadr1 = dof_parentid[dofadr1]
-            else:
-              dofadr0 = dof_parentid[dofadr0]
-
-            if dofadr0 == -1 or dofadr1 == -1:
-              # reached tree root, no common ancestral dof
-              break
-
-          # found common ancestral dof
-          if dofadr0 == dofadr1:
-            dofadr_common = dofadr0
-
-        translational_transmission = not (gear[0] == 0.0 and gear[1] == 0.0 and gear[2] == 0.0)
-        rotational_transmission = not (gear[3] == 0.0 and gear[4] == 0.0 and gear[5] == 0.0)
-
-        site_xpos = site_xpos_in[worldid, siteid]
-        ref_xpos = site_xpos_in[worldid, refid]
-        ref_xquat = site_xquat_in[worldid, refid]
-        ref_xmat = math.quat_to_mat(ref_xquat)
-
-        length = float(0.0)
-
-        if translational_transmission:
-          # vec: site position in reference site frame
-          vec = wp.transpose(ref_xmat) @ (site_xpos - ref_xpos)
-          length += wp.dot(vec, gear_translation)
-
-          wrench_translation = ref_xmat @ gear_translation
-
-        if rotational_transmission:
-          # convert difference to expmap (axis-angle)
-          vec = math.quat_sub(site_xquat_in[worldid, siteid], ref_xquat)
-          length += wp.dot(vec, gear_rotational)
-
-          wrench_rotation = ref_xmat @ gear_rotational
-
-        actuator_length_out[worldid, actid] = length
-
-        # count dofs
-        da1_init = int(-1)
-        da2_init = int(-1)
-        if b0 > 0:
-          da1_init = body_dofadr[b0] + body_dofnum[b0] - 1
-        if b1 > 0:
-          da2_init = body_dofadr[b1] + body_dofnum[b1] - 1
-
-        da1 = da1_init
-        da2 = da2_init
-        ndof = int(0)
-        while da1 >= 0 or da2 >= 0:
-          da = wp.max(da1, da2)
-          if da1 == da and da2 == da:
-            break
-          ndof += 1
-          if da1 == da:
-            da1 = dof_parentid[da1]
-          if da2 == da:
-            da2 = dof_parentid[da2]
-
-        moment_rownnz_out[worldid, actid] = ndof
-        rowadr = wp.atomic_add(moment_nnz, worldid, ndof)
-        moment_rowadr_out[worldid, actid] = rowadr
-
-        # traverse dofs
-        da1 = da1_init
-        da2 = da2_init
-
-        ptr = ndof - 1
-        while da1 >= 0 or da2 >= 0:
-          da = wp.max(da1, da2)
-          if da1 == da and da2 == da:
-            break
-
-          jacp, jacr = support.jac_dof(
-            body_parentid,
-            body_rootid,
-            dof_bodyid,
-            body_isdofancestor,
-            subtree_com_in,
-            cdof_in,
-            site_xpos,
-            site_bodyid[siteid],
-            da,
-            worldid,
-          )
-          jacpref, jacrref = support.jac_dof(
-            body_parentid,
-            body_rootid,
-            dof_bodyid,
-            body_isdofancestor,
-            subtree_com_in,
-            cdof_in,
-            ref_xpos,
-            site_bodyid[refid],
-            da,
-            worldid,
-          )
-
-          moment = float(0.0)
-          if translational_transmission:
-            moment += wp.dot(jacp - jacpref, wrench_translation)
-          if rotational_transmission:
-            moment += wp.dot(jacr - jacrref, wrench_rotation)
-
-          sparseid = rowadr + ptr
-          moment_colind_out[worldid, sparseid] = da
-          actuator_moment_out[worldid, sparseid] = moment
-          ptr -= 1
-
-          if da1 == da:
-            da1 = dof_parentid[da1]
-          if da2 == da:
-            da2 = dof_parentid[da2]
-    else:
-      wp.printf("unhandled transmission type %d\n", trntype)
-
-  return kernel
+  else:
+    wp.printf("unhandled transmission type %d\n", trntype)
 
 
 @cache_kernel
@@ -4291,11 +4227,8 @@ def transmission(m: Model, d: Data):
   Updates the actuator length and moments for all actuators in the model, including joint
   and tendon transmissions.
   """
-  # TODO(team): investigate pre-computing moment_rownnz, moment_rowadr, moment_colind
-  moment_nnz = wp.zeros((d.nworld,), dtype=int)
-
   wp.launch(
-    _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+    _transmission,
     dim=(d.nworld, m.nactuator),
     inputs=[
       m.nv,
@@ -4314,6 +4247,7 @@ def transmission(m: Model, d: Data):
       m.ten_J_rowadr,
       m.ten_J_colind,
       m.actuator_trntype,
+      m.actuator_moment_range,
       m.actuator_trnid,
       m.actuator_cranklength,
       m.actuator_gear,
@@ -4325,7 +4259,6 @@ def transmission(m: Model, d: Data):
       d.cdof,
       d.ten_J,
       d.ten_length,
-      moment_nnz,
     ],
     outputs=[d.actuator_length, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
   )
