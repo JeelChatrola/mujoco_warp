@@ -116,6 +116,10 @@ def _create_array(data: Any, spec, sizes: dict[str, int], batch_size: int = 1) -
     for dim in spec_shape
   )
 
+  # Skip host conversion and upload for fields with no elements.
+  if 0 in shape and (data is None or isinstance(data, np.ndarray) and not data.size):
+    return wp.empty(shape, dtype=spec.dtype)
+
   is_batched = spec_shape[0] in ("*", "nworld")
 
   if data is None:
