@@ -2210,6 +2210,7 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(set(d.contact.dim.numpy()[: d.nacon.numpy()[0]]), {3, 4, 6})
 
     ctx = solver.create_solver_context(m, d)
+    np.testing.assert_array_equal(ctx.cone_weight.numpy(), 0.0)
     solver.init_context(m, d, ctx, grad=True)
     ctx.done.fill_(False)
 
@@ -3604,6 +3605,8 @@ class SolverTest(parameterized.TestCase):
               </body>
             </body>
           </body>
+          <!-- Ensure some complete 32-byte sectors lie below the diagonal. -->
+          <body><freejoint/><geom size=".05" contype="0" conaffinity="0"/></body>
         </worldbody>
         <tendon>
           <fixed frictionloss="20">
@@ -3654,6 +3657,7 @@ class SolverTest(parameterized.TestCase):
 
     def _check_h(state):
       h_actual = ctx.h.numpy()
+      np.testing.assert_array_equal(np.tril(h_actual, k=-1), 0.0)
       for w in range(nworld):
         h = np.zeros((m.nv, m.nv))
         mujoco.mj_fullM(mjm, mjds[w], h)
