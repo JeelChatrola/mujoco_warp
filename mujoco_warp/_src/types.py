@@ -1883,7 +1883,7 @@ class Model:
     body_freeadr: body ids of free bodies                    (nbodyfree,)
     jnt_limited_slide_hinge_adr: limited/slide/hinge jntadr
     jnt_limited_ball_adr: limited/ball jntadr
-    body_isdofancestor: precomputed mask of which DOFs affect each body
+    dof_subtree: half-open interval of bodies moved by each DOF (nv, 2)
     nxn_geom_pair: collision pair geom ids [-2, ngeom-1]
     nxn_geom_pair_filtered: valid collision pair geom ids
                             [-1, ngeom - 1]
@@ -2558,7 +2558,7 @@ class Model:
   body_freeadr: array("nbodyfree", int)
   jnt_limited_slide_hinge_adr: array("njnt_limited_slide_hinge", int)
   jnt_limited_ball_adr: array("njnt_limited_ball", int)
-  body_isdofancestor: array("nbody", "nv_pad", bool)
+  dof_subtree: array("nv", wp.vec2i)
   nxn_geom_pair: array("nnxn_geom_pair", wp.vec2i)
   nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_pairid: array("nnxn_geom_pair", wp.vec2i)
@@ -2708,6 +2708,17 @@ class Model:
   flex_rodedge_jnt: array("nflexrodedge", int)
   flex_elem_rodedge: array("nflexelem", wp.vec2i)
   flex_vert_rodelem: array("nflexvert", int)
+
+  @cached_property
+  def body_isdofancestor(self) -> wp.array:
+    """Materialize the legacy padded body-by-DOF mask on demand."""
+    from mujoco_warp._src import support
+
+    device = self.dof_subtree.device
+    result = wp.zeros((self.nbody, self.nv_pad), dtype=int, device=device)
+    if self.nv:
+      wp.launch(support._ancestor_mask, dim=(self.nbody, self.nv), inputs=[self.dof_subtree], outputs=[result], device=device)
+    return result
 
   @cached_property
   def M_elemid(self) -> wp.array:

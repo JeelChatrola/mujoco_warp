@@ -455,7 +455,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
     eq_solref: wp.array2d[wp.vec2],
     eq_solimp: wp.array2d[vec5],
     eq_data: wp.array2d[vec12],
-    body_isdofancestor: wp.array2d[bool],
+    dof_subtree: wp.array[wp.vec2i],
     eq_connect_adr: wp.array[int],
     # Data in:
     qvel_in: wp.array2d[float],
@@ -628,7 +628,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
           body_parentid,
           body_rootid,
           dof_bodyid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           pos1,
@@ -640,7 +640,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
           body_parentid,
           body_rootid,
           dof_bodyid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           pos2,
@@ -657,7 +657,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           cvel_in,
@@ -674,7 +674,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           cvel_in,
@@ -707,7 +707,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
           body_parentid,
           body_rootid,
           dof_bodyid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           pos1,
@@ -719,7 +719,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
           body_parentid,
           body_rootid,
           dof_bodyid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           pos2,
@@ -736,7 +736,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           cvel_in,
@@ -753,7 +753,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           cvel_in,
@@ -1521,7 +1521,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
     eq_solref: wp.array2d[wp.vec2],
     eq_solimp: wp.array2d[vec5],
     eq_data: wp.array2d[vec12],
-    body_isdofancestor: wp.array2d[bool],
+    dof_subtree: wp.array[wp.vec2i],
     eq_wld_adr: wp.array[int],
     # Data in:
     qvel_in: wp.array2d[float],
@@ -1730,7 +1730,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
           body_parentid,
           body_rootid,
           dof_bodyid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           pos1,
@@ -1742,7 +1742,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
           body_parentid,
           body_rootid,
           dof_bodyid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           pos2,
@@ -1764,7 +1764,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           cvel_in,
@@ -1781,7 +1781,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           cvel_in,
@@ -1822,7 +1822,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
           body_parentid,
           body_rootid,
           dof_bodyid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           pos1,
@@ -1834,7 +1834,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
           body_parentid,
           body_rootid,
           dof_bodyid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           pos2,
@@ -1860,7 +1860,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           cvel_in,
@@ -1877,7 +1877,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
           jnt_dofadr,
           dof_bodyid,
           dof_jntid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           cvel_in,
@@ -2027,7 +2027,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     eq_solref: wp.array2d[wp.vec2],
     eq_solimp: wp.array2d[vec5],
     eq_data: wp.array2d[vec12],
-    body_isdofancestor: wp.array2d[bool],
+    dof_subtree: wp.array[wp.vec2i],
     eq_flexstrain_adr: wp.array[int],
     flexstrain_J_rownnz: wp.array[int],
     flexstrain_J_rowadr: wp.array[int],
@@ -2244,7 +2244,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
         J_val = float(0.0)
         for k in range(npc):
           b = bodyids[k]
-          is_anc = (q_body == b) if parentids[k] == 0 else body_isdofancestor[b, q]
+          is_anc = (q_body == b) if parentids[k] == 0 else support.moves_body(dof_subtree[q], b)
           if is_anc:
             jacp = cdof_lin + wp.cross(cdof_ang, offsets[k])
             J_val += wp.dot(eig_world[k], jacp)
@@ -4026,7 +4026,7 @@ def _efc_contact_jac_sparse(cone_type: types.ConeType, nmaxdim: int, max_records
 def _rod_side_dof_jac_delta(
   # Model:
   body_rootid: wp.array[int],
-  body_isdofancestor: wp.array2d[bool],
+  dof_subtree: wp.array[wp.vec2i],
   # Data in:
   subtree_com_in: wp.array2d[wp.vec3],
   cdof_in: wp.array2d[wp.spatial_vector],
@@ -4058,7 +4058,7 @@ def _rod_side_dof_jac_delta(
     dr += dr_twist
   if active_rod:
     cdof = cdof_in[worldid, dofid]
-    if b0 >= 0 and body_isdofancestor[b0, dofid]:
+    if b0 >= 0 and support.moves_body(dof_subtree[dofid], b0):
       dp0, dr0 = support.rod_contact_dof_delta(
         cdof,
         x0 - subtree_com_in[worldid, body_rootid[b0]],
@@ -4073,7 +4073,7 @@ def _rod_side_dof_jac_delta(
       )
       dp += dp0
       dr += dr0
-    if b1 >= 0 and body_isdofancestor[b1, dofid]:
+    if b1 >= 0 and support.moves_body(dof_subtree[dofid], b1):
       dp1, dr1 = support.rod_contact_dof_delta(
         cdof,
         x1 - subtree_com_in[worldid, body_rootid[b1]],
@@ -4313,7 +4313,7 @@ def _efc_contact_jac_sparse_flex(
     flex_cellempty: wp.array[bool],
     flex_elem: wp.array[int],
     flex_vert0: wp.array[wp.vec3],
-    body_isdofancestor: wp.array2d[bool],
+    dof_subtree: wp.array[wp.vec2i],
     flex_rod_has_twist: wp.array[bool],
     flex_rod_edgeadr: wp.array[int],
     flex_rod_edgenum: wp.array[int],
@@ -4506,7 +4506,7 @@ def _efc_contact_jac_sparse_flex(
                   body_parentid,
                   body_rootid,
                   dof_bodyid,
-                  body_isdofancestor,
+                  dof_subtree,
                   subtree_com_in,
                   cdof_in,
                   con_pos,
@@ -4731,28 +4731,28 @@ def _efc_contact_jac_sparse_flex(
           jac1r = wp.vec3(0.0)
         if dof1_0 == da and weights1[0] != 0.0:
           jp, jr = support.jac_dof(
-            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_0, da, worldid
+            body_parentid, body_rootid, dof_bodyid, dof_subtree, subtree_com_in, cdof_in, con_pos, b1_0, da, worldid
           )
           jac1p += jp * weights1[0]
           if wp.static(nmaxcondim > 3):
             jac1r += jr * weights1[0]
         if dof1_1 == da and weights1[1] != 0.0:
           jp, jr = support.jac_dof(
-            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_1, da, worldid
+            body_parentid, body_rootid, dof_bodyid, dof_subtree, subtree_com_in, cdof_in, con_pos, b1_1, da, worldid
           )
           jac1p += jp * weights1[1]
           if wp.static(nmaxcondim > 3):
             jac1r += jr * weights1[1]
         if dof1_2 == da and weights1[2] != 0.0:
           jp, jr = support.jac_dof(
-            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_2, da, worldid
+            body_parentid, body_rootid, dof_bodyid, dof_subtree, subtree_com_in, cdof_in, con_pos, b1_2, da, worldid
           )
           jac1p += jp * weights1[2]
           if wp.static(nmaxcondim > 3):
             jac1r += jr * weights1[2]
         if dof1_3 == da and weights1[3] != 0.0:
           jp, jr = support.jac_dof(
-            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_3, da, worldid
+            body_parentid, body_rootid, dof_bodyid, dof_subtree, subtree_com_in, cdof_in, con_pos, b1_3, da, worldid
           )
           jac1p += jp * weights1[3]
           if wp.static(nmaxcondim > 3):
@@ -4763,28 +4763,28 @@ def _efc_contact_jac_sparse_flex(
           jac2r = wp.vec3(0.0)
         if dof2_0 == da and weights2[0] != 0.0:
           jp, jr = support.jac_dof(
-            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_0, da, worldid
+            body_parentid, body_rootid, dof_bodyid, dof_subtree, subtree_com_in, cdof_in, con_pos, b2_0, da, worldid
           )
           jac2p += jp * weights2[0]
           if wp.static(nmaxcondim > 3):
             jac2r += jr * weights2[0]
         if dof2_1 == da and weights2[1] != 0.0:
           jp, jr = support.jac_dof(
-            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_1, da, worldid
+            body_parentid, body_rootid, dof_bodyid, dof_subtree, subtree_com_in, cdof_in, con_pos, b2_1, da, worldid
           )
           jac2p += jp * weights2[1]
           if wp.static(nmaxcondim > 3):
             jac2r += jr * weights2[1]
         if dof2_2 == da and weights2[2] != 0.0:
           jp, jr = support.jac_dof(
-            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_2, da, worldid
+            body_parentid, body_rootid, dof_bodyid, dof_subtree, subtree_com_in, cdof_in, con_pos, b2_2, da, worldid
           )
           jac2p += jp * weights2[2]
           if wp.static(nmaxcondim > 3):
             jac2r += jr * weights2[2]
         if dof2_3 == da and weights2[3] != 0.0:
           jp, jr = support.jac_dof(
-            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_3, da, worldid
+            body_parentid, body_rootid, dof_bodyid, dof_subtree, subtree_com_in, cdof_in, con_pos, b2_3, da, worldid
           )
           jac2p += jp * weights2[3]
           if wp.static(nmaxcondim > 3):
@@ -4798,7 +4798,7 @@ def _efc_contact_jac_sparse_flex(
         if wp.static(has_1d_flex):
           dp_r0, dr_r0 = _rod_side_dof_jac_delta(
             body_rootid,
-            body_isdofancestor,
+            dof_subtree,
             subtree_com_in,
             cdof_in,
             worldid,
@@ -4823,7 +4823,7 @@ def _efc_contact_jac_sparse_flex(
           )
           dp_r1, dr_r1 = _rod_side_dof_jac_delta(
             body_rootid,
-            body_isdofancestor,
+            dof_subtree,
             subtree_com_in,
             cdof_in,
             worldid,
@@ -4923,7 +4923,7 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
     # Model:
     body_rootid: wp.array[int],
     geom_bodyid: wp.array[int],
-    body_isdofancestor: wp.array2d[bool],
+    dof_subtree: wp.array[wp.vec2i],
     # Data in:
     ne_in: wp.array[int],
     nf_in: wp.array[int],
@@ -4979,11 +4979,13 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
         wp.tile_arange(TILE_SIZE, dtype=int),
         wp.tile_full(TILE_SIZE, group_nv_in[worldid, groupid], dtype=int),
       )
+      subtree_tile = wp.tile_load_indexed(dof_subtree, dofs, shape=(TILE_SIZE,))
       cdof_tile = wp.tile_load_indexed(cdof_in[worldid], dofs, shape=(TILE_SIZE,))
       qvel_tile = wp.tile_load_indexed(qvel_in[worldid], dofs, shape=(TILE_SIZE,))
     else:
       efcid_start = ne_in[worldid] + nf_in[worldid] + nl_in[worldid]
       efcid_end = wp.min(nefc_in[worldid], njmax_in)
+      subtree_tile = wp.tile_load(dof_subtree, shape=TILE_SIZE, bounds_check=True)
       cdof_tile = wp.tile_load(cdof_in[worldid], shape=TILE_SIZE, offset=0, bounds_check=True)
       qvel_tile = wp.tile_load(qvel_in[worldid], shape=TILE_SIZE, offset=0, bounds_check=True)
 
@@ -5020,18 +5022,12 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
 
           con_pos = pos_in[conid]
           offset1 = con_pos - subtree_com_in[worldid, body_rootid[body1]]
-          if wp.static(ISLAND):
-            affects1_tile = wp.tile_load_indexed(body_isdofancestor[body1], dofs, shape=(TILE_SIZE,))
-          else:
-            affects1_tile = wp.tile_load(body_isdofancestor[body1], shape=TILE_SIZE, offset=0, bounds_check=True)
+          affects1_tile = wp.tile_map(support.moves_body_mask, subtree_tile, body1)
           jacp1_tile = wp.tile_map(support._compute_jacp, cdof_tile, offset1, affects1_tile)
           jacr1_tile = wp.tile_map(support._compute_jacr, cdof_tile, affects1_tile)
 
           offset2 = con_pos - subtree_com_in[worldid, body_rootid[body2]]
-          if wp.static(ISLAND):
-            affects2_tile = wp.tile_load_indexed(body_isdofancestor[body2], dofs, shape=(TILE_SIZE,))
-          else:
-            affects2_tile = wp.tile_load(body_isdofancestor[body2], shape=TILE_SIZE, offset=0, bounds_check=True)
+          affects2_tile = wp.tile_map(support.moves_body_mask, subtree_tile, body2)
           jacp2_tile = wp.tile_map(support._compute_jacp, cdof_tile, offset2, affects2_tile)
           jacr2_tile = wp.tile_map(support._compute_jacr, cdof_tile, affects2_tile)
 
@@ -5128,7 +5124,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
     flex_cellempty: wp.array[bool],
     flex_elem: wp.array[int],
     flex_vert0: wp.array[wp.vec3],
-    body_isdofancestor: wp.array2d[bool],
+    dof_subtree: wp.array[wp.vec2i],
     flex_rod_has_twist: wp.array[bool],
     flex_rod_edgeadr: wp.array[int],
     flex_rod_edgenum: wp.array[int],
@@ -5171,6 +5167,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
 
       worldid = worldid_in[conid]
       condim = condim_in[conid]
+      subtree_tile = wp.tile_load(dof_subtree, shape=TILE_SIZE, bounds_check=True)
       cdof_tile = wp.tile_load(cdof_in[worldid], shape=TILE_SIZE, bounds_check=True)
       qvel_tile = wp.tile_load(qvel_in[worldid], shape=TILE_SIZE, bounds_check=True)
 
@@ -5262,7 +5259,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
         support._compute_jacp,
         cdof_tile,
         con_pos - subtree_com_in[worldid, body_rootid[b1_0]],
-        wp.tile_load(body_isdofancestor[b1_0], shape=TILE_SIZE, bounds_check=True),
+        wp.tile_map(support.moves_body_mask, subtree_tile, b1_0),
       )
       jacp1_tile = wp.tile_map(wp.mul, jacp1_tile, weights1[0])
       if b1_1 >= 0 and weights1[1] != 0.0:
@@ -5270,7 +5267,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
           support._compute_jacp,
           cdof_tile,
           con_pos - subtree_com_in[worldid, body_rootid[b1_1]],
-          wp.tile_load(body_isdofancestor[b1_1], shape=TILE_SIZE, bounds_check=True),
+          wp.tile_map(support.moves_body_mask, subtree_tile, b1_1),
         )
         jacp1_tile = wp.tile_map(wp.add, jacp1_tile, wp.tile_map(wp.mul, t_jacp, weights1[1]))
       if b1_2 >= 0 and weights1[2] != 0.0:
@@ -5278,7 +5275,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
           support._compute_jacp,
           cdof_tile,
           con_pos - subtree_com_in[worldid, body_rootid[b1_2]],
-          wp.tile_load(body_isdofancestor[b1_2], shape=TILE_SIZE, bounds_check=True),
+          wp.tile_map(support.moves_body_mask, subtree_tile, b1_2),
         )
         jacp1_tile = wp.tile_map(wp.add, jacp1_tile, wp.tile_map(wp.mul, t_jacp, weights1[2]))
       if b1_3 >= 0 and weights1[3] != 0.0:
@@ -5286,7 +5283,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
           support._compute_jacp,
           cdof_tile,
           con_pos - subtree_com_in[worldid, body_rootid[b1_3]],
-          wp.tile_load(body_isdofancestor[b1_3], shape=TILE_SIZE, bounds_check=True),
+          wp.tile_map(support.moves_body_mask, subtree_tile, b1_3),
         )
         jacp1_tile = wp.tile_map(wp.add, jacp1_tile, wp.tile_map(wp.mul, t_jacp, weights1[3]))
 
@@ -5295,7 +5292,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
         support._compute_jacp,
         cdof_tile,
         con_pos - subtree_com_in[worldid, body_rootid[b2_0]],
-        wp.tile_load(body_isdofancestor[b2_0], shape=TILE_SIZE, bounds_check=True),
+        wp.tile_map(support.moves_body_mask, subtree_tile, b2_0),
       )
       jacp2_tile = wp.tile_map(wp.mul, jacp2_tile, weights2[0])
       if b2_1 >= 0 and weights2[1] != 0.0:
@@ -5303,7 +5300,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
           support._compute_jacp,
           cdof_tile,
           con_pos - subtree_com_in[worldid, body_rootid[b2_1]],
-          wp.tile_load(body_isdofancestor[b2_1], shape=TILE_SIZE, bounds_check=True),
+          wp.tile_map(support.moves_body_mask, subtree_tile, b2_1),
         )
         jacp2_tile = wp.tile_map(wp.add, jacp2_tile, wp.tile_map(wp.mul, t_jacp, weights2[1]))
       if b2_2 >= 0 and weights2[2] != 0.0:
@@ -5311,7 +5308,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
           support._compute_jacp,
           cdof_tile,
           con_pos - subtree_com_in[worldid, body_rootid[b2_2]],
-          wp.tile_load(body_isdofancestor[b2_2], shape=TILE_SIZE, bounds_check=True),
+          wp.tile_map(support.moves_body_mask, subtree_tile, b2_2),
         )
         jacp2_tile = wp.tile_map(wp.add, jacp2_tile, wp.tile_map(wp.mul, t_jacp, weights2[2]))
       if b2_3 >= 0 and weights2[3] != 0.0:
@@ -5319,7 +5316,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
           support._compute_jacp,
           cdof_tile,
           con_pos - subtree_com_in[worldid, body_rootid[b2_3]],
-          wp.tile_load(body_isdofancestor[b2_3], shape=TILE_SIZE, bounds_check=True),
+          wp.tile_map(support.moves_body_mask, subtree_tile, b2_3),
         )
         jacp2_tile = wp.tile_map(wp.add, jacp2_tile, wp.tile_map(wp.mul, t_jacp, weights2[3]))
 
@@ -5330,28 +5327,28 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
         jacr1_tile = wp.tile_map(
           support._compute_jacr,
           cdof_tile,
-          wp.tile_load(body_isdofancestor[b1_0], shape=TILE_SIZE, bounds_check=True),
+          wp.tile_map(support.moves_body_mask, subtree_tile, b1_0),
         )
         jacr1_tile = wp.tile_map(wp.mul, jacr1_tile, weights1[0])
         if b1_1 >= 0 and weights1[1] != 0.0:
           t_jacr = wp.tile_map(
             support._compute_jacr,
             cdof_tile,
-            wp.tile_load(body_isdofancestor[b1_1], shape=TILE_SIZE, bounds_check=True),
+            wp.tile_map(support.moves_body_mask, subtree_tile, b1_1),
           )
           jacr1_tile = wp.tile_map(wp.add, jacr1_tile, wp.tile_map(wp.mul, t_jacr, weights1[1]))
         if b1_2 >= 0 and weights1[2] != 0.0:
           t_jacr = wp.tile_map(
             support._compute_jacr,
             cdof_tile,
-            wp.tile_load(body_isdofancestor[b1_2], shape=TILE_SIZE, bounds_check=True),
+            wp.tile_map(support.moves_body_mask, subtree_tile, b1_2),
           )
           jacr1_tile = wp.tile_map(wp.add, jacr1_tile, wp.tile_map(wp.mul, t_jacr, weights1[2]))
         if b1_3 >= 0 and weights1[3] != 0.0:
           t_jacr = wp.tile_map(
             support._compute_jacr,
             cdof_tile,
-            wp.tile_load(body_isdofancestor[b1_3], shape=TILE_SIZE, bounds_check=True),
+            wp.tile_map(support.moves_body_mask, subtree_tile, b1_3),
           )
           jacr1_tile = wp.tile_map(wp.add, jacr1_tile, wp.tile_map(wp.mul, t_jacr, weights1[3]))
 
@@ -5359,28 +5356,28 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
         jacr2_tile = wp.tile_map(
           support._compute_jacr,
           cdof_tile,
-          wp.tile_load(body_isdofancestor[b2_0], shape=TILE_SIZE, bounds_check=True),
+          wp.tile_map(support.moves_body_mask, subtree_tile, b2_0),
         )
         jacr2_tile = wp.tile_map(wp.mul, jacr2_tile, weights2[0])
         if b2_1 >= 0 and weights2[1] != 0.0:
           t_jacr = wp.tile_map(
             support._compute_jacr,
             cdof_tile,
-            wp.tile_load(body_isdofancestor[b2_1], shape=TILE_SIZE, bounds_check=True),
+            wp.tile_map(support.moves_body_mask, subtree_tile, b2_1),
           )
           jacr2_tile = wp.tile_map(wp.add, jacr2_tile, wp.tile_map(wp.mul, t_jacr, weights2[1]))
         if b2_2 >= 0 and weights2[2] != 0.0:
           t_jacr = wp.tile_map(
             support._compute_jacr,
             cdof_tile,
-            wp.tile_load(body_isdofancestor[b2_2], shape=TILE_SIZE, bounds_check=True),
+            wp.tile_map(support.moves_body_mask, subtree_tile, b2_2),
           )
           jacr2_tile = wp.tile_map(wp.add, jacr2_tile, wp.tile_map(wp.mul, t_jacr, weights2[2]))
         if b2_3 >= 0 and weights2[3] != 0.0:
           t_jacr = wp.tile_map(
             support._compute_jacr,
             cdof_tile,
-            wp.tile_load(body_isdofancestor[b2_3], shape=TILE_SIZE, bounds_check=True),
+            wp.tile_map(support.moves_body_mask, subtree_tile, b2_3),
           )
           jacr2_tile = wp.tile_map(wp.add, jacr2_tile, wp.tile_map(wp.mul, t_jacr, weights2[3]))
 
@@ -5454,11 +5451,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
               rwk = rw0 if k_end == 0 else rw1
               resgn = -1.0 if k_end == 0 else 1.0
               if rbk >= 0:
-                aff_tile = wp.tile_load(
-                  body_isdofancestor[rbk],
-                  shape=TILE_SIZE,
-                  bounds_check=True,
-                )
+                aff_tile = wp.tile_map(support.moves_body_mask, subtree_tile, rbk)
                 jv_tile = wp.tile_map(
                   support._compute_jacp,
                   cdof_tile,
@@ -6164,7 +6157,7 @@ def _make_rows(
           m.eq_solref,
           m.eq_solimp,
           m.eq_data,
-          m.body_isdofancestor,
+          m.dof_subtree,
           m.eq_connect_adr,
           d.qvel,
           d.eq_active,
@@ -6232,7 +6225,7 @@ def _make_rows(
           m.eq_solref,
           m.eq_solimp,
           m.eq_data,
-          m.body_isdofancestor,
+          m.dof_subtree,
           m.eq_wld_adr,
           d.qvel,
           d.eq_active,
@@ -6480,7 +6473,7 @@ def _make_rows(
               m.eq_solref,
               m.eq_solimp,
               m.eq_data,
-              m.body_isdofancestor,
+              m.dof_subtree,
               m.eq_flexstrain_adr,
               m.flexstrain_J_rownnz,
               m.flexstrain_J_rowadr,
@@ -6917,7 +6910,7 @@ def _make_rows(
               m.flex_cellempty,
               m.flex_elem,
               m.flex_vert0,
-              m.body_isdofancestor,
+              m.dof_subtree,
               m.flex_rod_has_twist,
               m.flex_rod_edgeadr,
               m.flex_rod_edgenum,
@@ -6993,7 +6986,7 @@ def _make_rows(
               inputs=[
                 m.body_rootid,
                 m.geom_bodyid,
-                m.body_isdofancestor,
+                m.dof_subtree,
                 d.ne,
                 d.nf,
                 d.nl,
@@ -7048,7 +7041,7 @@ def _make_rows(
               m.flex_cellempty,
               m.flex_elem,
               m.flex_vert0,
-              m.body_isdofancestor,
+              m.dof_subtree,
               m.flex_rod_has_twist,
               m.flex_rod_edgeadr,
               m.flex_rod_edgenum,
@@ -7088,7 +7081,7 @@ def _make_rows(
             inputs=[
               m.body_rootid,
               m.geom_bodyid,
-              m.body_isdofancestor,
+              m.dof_subtree,
               d.ne,
               d.nf,
               d.nl,

@@ -1544,7 +1544,7 @@ def _qderiv_ellipsoid_fluid(deterministic: bool = False):
     geom_fluid: wp.array2d[float],
     M_colind: wp.array[int],
     body_fluid_ellipsoid_adr: wp.array[int],
-    body_isdofancestor: wp.array2d[bool],
+    dof_subtree: wp.array[wp.vec2i],
     M_hinit_i: wp.array[int],
     # Data in:
     xipos_in: wp.array2d[wp.vec3],
@@ -1573,7 +1573,7 @@ def _qderiv_ellipsoid_fluid(deterministic: bool = False):
     if bodyid_i == 0:
       return
 
-    if not body_isdofancestor[bodyid, dofiid]:
+    if not support.moves_body(dof_subtree[dofiid], bodyid):
       return
 
     wind = opt_wind[worldid % opt_wind.shape[0]]
@@ -1731,7 +1731,7 @@ def _qderiv_box_fluid(deterministic: bool = False):
     dof_bodyid: wp.array[int],
     M_colind: wp.array[int],
     body_fluid_box_adr: wp.array[int],
-    body_isdofancestor: wp.array2d[bool],
+    dof_subtree: wp.array[wp.vec2i],
     M_hinit_i: wp.array[int],
     # Data in:
     xipos_in: wp.array2d[wp.vec3],
@@ -1753,7 +1753,7 @@ def _qderiv_box_fluid(deterministic: bool = False):
     if bodyid_i == 0:
       return
 
-    if not body_isdofancestor[bodyid, dofiid]:
+    if not support.moves_body(dof_subtree[dofiid], bodyid):
       return
 
     wind = opt_wind[worldid % opt_wind.shape[0]]
@@ -2168,7 +2168,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         m.geom_fluid,
         m.M_colind,
         m.body_fluid_ellipsoid_adr,
-        m.body_isdofancestor,
+        m.dof_subtree,
         m.M_hinit_i,
         d.xipos,
         d.geom_xpos,
@@ -2195,7 +2195,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         m.dof_bodyid,
         m.M_colind,
         m.body_fluid_box_adr,
-        m.body_isdofancestor,
+        m.dof_subtree,
         m.M_hinit_i,
         d.xipos,
         d.xiquat,
@@ -5676,7 +5676,7 @@ def eff_shift(m: Model, d: Data, efm_con: Optional[tuple] = None):
         m.geom_fluid,
         m.M_colind,
         m.body_fluid_ellipsoid_adr,
-        m.body_isdofancestor,
+        m.dof_subtree,
         m.M_hinit_i,
         d.xipos,
         d.geom_xpos,
@@ -5703,7 +5703,7 @@ def eff_shift(m: Model, d: Data, efm_con: Optional[tuple] = None):
         m.dof_bodyid,
         m.M_colind,
         m.body_fluid_box_adr,
-        m.body_isdofancestor,
+        m.dof_subtree,
         m.M_hinit_i,
         d.xipos,
         d.xiquat,

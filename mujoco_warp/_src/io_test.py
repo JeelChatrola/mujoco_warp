@@ -516,8 +516,10 @@ class IOTest(parameterized.TestCase):
       """
     )
     m = put_model(mjm)
+    self.assertNotIn("body_isdofancestor", vars(m))
+    np.testing.assert_array_equal(m.dof_subtree.numpy(), [[1, 5], [3, 4], [4, 5], [5, 6]])
     mask = m.body_isdofancestor.numpy()
-    self.assertEqual(mask.dtype, np.bool_)
+    self.assertEqual(mask.dtype, np.int32)
     self.assertEqual(mask.shape, (m.nbody, m.nv_pad))
     expected = np.zeros_like(mask)
     expected[1:5, 0] = True
