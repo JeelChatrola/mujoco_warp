@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests for ray functions."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -22,6 +24,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
+from mujoco_warp._src import io
 from mujoco_warp._src.types import vec6
 
 # tolerance for difference between MuJoCo and MJX ray calculations - mostly
@@ -358,6 +361,52 @@ class RayTest(parameterized.TestCase):
     _assert_eq(bvh_geomid_np, geomid_np, "bvh geom_id")
     _assert_eq(bvh_dist_np, dist_np, "bvh dist")
     _assert_eq(bvh_normal_np, normal_np, "bvh normal")
+
+  @parameterized.parameters(1, 2)
+  def test_deferred_mesh_rays(self, nworld):
+    """The first call can be captured. A later eager call caches its own traversal arrays."""
+    mjm, _, eager, d = test_data.fixture("ray.xml", nworld=nworld)
+    with mock.patch.object(io, "_DEFER_MESH_FACES", 1):
+      lazy = mjw.put_model(mjm)
+    self.assertEqual(lazy.bvh_next.size, 0)
+    self.assertEqual(lazy.bvh_aabb.size, 0)
+    origins = np.tile(np.array([2, 2, 2], dtype=np.float32), (nworld, 257, 1))
+    if nworld == 2:
+      origins[1, :, 1] = -2
+    rng = np.random.default_rng(42)
+    target = mjm.geom_pos[np.flatnonzero(mjm.geom_type == mujoco.mjtGeom.mjGEOM_MESH)]
+    directions = target[np.arange(257) % len(target)] + rng.uniform(-0.2, 0.2, origins.shape) - origins
+    pnt = wp.array(origins, dtype=wp.vec3)
+    vec = wp.array(directions, dtype=wp.vec3)
+    exclude = wp.full(257, -1, dtype=int)
+    outputs = [wp.empty((nworld, 257), dtype=dtype) for dtype in (float, int, wp.vec3)]
+
+    def cast(model):
+      mjw.rays(model, d, pnt, vec, vec6(-1, -1, -1, -1, -1, -1), True, exclude, *outputs)
+
+    cast(eager)
+    expected = [out.numpy().copy() for out in outputs]
+    self.assertTrue(np.any(expected[1] >= 0))
+    if wp.get_device().is_cuda:
+      with wp.ScopedCapture() as capture:
+        cast(lazy)
+      self.assertEqual(lazy.bvh_next.size, 0)
+      for _ in range(2):
+        outputs[0].fill_(wp.inf)
+        wp.capture_launch(capture.graph)
+        for out, ref in zip(outputs, expected, strict=True):
+          np.testing.assert_array_equal(out.numpy(), ref)
+      del capture
+
+    cast(lazy)
+    np.testing.assert_array_equal(lazy.bvh_next.numpy(), eager.bvh_next.numpy())
+    root = mjm.mesh_bvhadr[0]
+    _assert_eq(lazy.bvh_aabb.numpy()[root:], eager.bvh_aabb.numpy()[root:], "bounds")
+    cached = lazy.bvh_aabb
+    cast(lazy)
+    self.assertIs(lazy.bvh_aabb, cached)
+    for out, ref in zip(outputs, expected, strict=True):
+      np.testing.assert_array_equal(out.numpy(), ref)
 
   @parameterized.parameters(1, 2)
   def test_mesh_bvh_matches_face_scan(self, nworld):

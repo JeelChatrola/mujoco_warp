@@ -42,6 +42,7 @@ from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import rot_vec_quat
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.math import upper_tri_index
+from mujoco_warp._src.ray import mesh_ray_tables
 from mujoco_warp._src.ray import ray_geom
 from mujoco_warp._src.ray import ray_mesh
 from mujoco_warp._src.ray import ray_sphere
@@ -1463,6 +1464,7 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
   spec_grid = ccd_grid_size(spec_k, d.naconmax, d.ncollision.device)
   if (use_multiccd or has_plane) and d.naccdmax > 0:
     spec_grid = min(spec_grid, d.naccdmax)
+  bounds, escape = mesh_ray_tables(m)
   wp.launch(
     spec_k,
     dim=spec_grid,
@@ -1477,7 +1479,7 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.body_weldid,
       m.bvh_child,
       m.bvh_nodeid,
-      m.bvh_aabb,
+      bounds,
       m.geom_type,
       m.geom_condim,
       m.geom_bodyid,
@@ -1518,7 +1520,7 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.pair_margin,
       m.pair_adhesion,
       m.pair_friction,
-      m.bvh_next,
+      escape,
       m.nxn_pairid,
       m.mesh_graphvert,
       d.geom_xpos,

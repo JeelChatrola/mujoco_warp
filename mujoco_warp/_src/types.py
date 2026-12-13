@@ -1455,7 +1455,7 @@ class Model:
     body_conaffinity: OR over all geom conaffinities         (nbody,)
     bvh_child: left and right children in tree               (nbvh, 2)
     bvh_nodeid: geom or elem id of node; -1: non-leaf        (nbvh,)
-    bvh_aabb: local center and half-size of static nodes     (nbvhstatic, 2, 3)
+    bvh_aabb: mesh ray centers and half-sizes, empty if deferred (nraybvh, 2, 3)
     oct_child: octree children                               (noct, 8)
     oct_aabb: octree axis-aligned bounding boxes             (noct, 2, 3)
     oct_coeff: octree interpolation coefficients             (noct, 8)
@@ -1778,7 +1778,7 @@ class Model:
     mapD2M: index mapping from D to M                        (nC,)
 
     # warp only fields:
-    bvh_next: next node after a mesh subtree (-1 at end)       (nbvhstatic,)
+    bvh_next: next node after a mesh subtree (-1 at end)       (nraybvh,)
     nefmK: number of non-zeros in effective flex stiffness matrix
     nefmdof: number of covered flex vertex triples
     nefmL: number of non-zeros in 1D rod effective Cholesky factor
@@ -2123,7 +2123,7 @@ class Model:
   body_conaffinity: array("nbody", int)
   bvh_child: array("nbvh", wp.vec2i)
   bvh_nodeid: array("nbvh", int)
-  bvh_aabb: array("nbvhstatic", 2, wp.vec3)
+  bvh_aabb: array("nraybvh", 2, wp.vec3)
   oct_child: array("noct", vec8i)
   oct_aabb: array("noct", 2, wp.vec3)
   oct_coeff: array("noct", vec8)
@@ -2445,7 +2445,7 @@ class Model:
   mapM2D: array("nD", int)
   mapD2M: array("nC", int)
   # warp only fields:
-  bvh_next: array("nbvhstatic", int)
+  bvh_next: array("nraybvh", int)
   nefmK: int
   nefmdof: int
   nefmL: int

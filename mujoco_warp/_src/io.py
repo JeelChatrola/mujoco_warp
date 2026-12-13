@@ -189,6 +189,10 @@ def _dense_J_to_sparse(
       adr += cols.size
 
 
+# Eager upload avoids a second setup path for small meshes.
+_DEFER_MESH_FACES = 4096
+
+
 def _mesh_bvh_next(mjm: mujoco.MjModel) -> np.ndarray:
   """Builds escape links for stackless traversal of all mesh BVHs."""
   escape = np.full(mjm.nbvhstatic, -1, dtype=np.int32)
@@ -1025,7 +1029,23 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # create model
   m = types.Model(**{f.name: getattr(mjm, f.name, None) for f in dataclasses.fields(types.Model)})
-  m.bvh_next = _mesh_bvh_next(mjm)
+  # Visual meshes in a physics-only rollout usually receive no rays. Only
+  # defer complete binary trees in the contiguous layout emitted by MuJoCo.
+  start = mjm.nbvhstatic - (2 * mjm.nmeshface - mjm.nmesh)
+  defer_bvh = (
+    _DEFER_MESH_FACES <= mjm.nmeshface < (1 << 30)
+    and not np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_RANGEFINDER)
+    and not np.any(mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF)
+    and not (mjm.opt.enableflags & int(types.EnableBit.SPECULATIVE))
+    and start >= 0
+    and np.all(mjm.mesh_bvhnum == 2 * mjm.mesh_facenum - 1)
+    and np.array_equal(mjm.mesh_bvhadr, start + 2 * mjm.mesh_faceadr - np.arange(mjm.nmesh))
+  )
+  if defer_bvh or not mjm.nmesh:
+    m.bvh_aabb = np.empty((0, 6), dtype=np.float32)
+    m.bvh_next = np.empty(0, dtype=np.int32)
+  else:
+    m.bvh_next = _mesh_bvh_next(mjm)
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   if m.mesh_hullvertadr is None:
     m.mesh_hullvertadr, m.mesh_hullblk, m.mesh_hulledge_vert, m.mesh_hulledge_id = _mesh_hull_blocks(mjm)
@@ -2429,6 +2449,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nflexplane": len(m.flex_plane_id),
       "nflexgeom": len(m.flex_geom_id),
       "nflexbvhleaf": len(m.flex_bvh_leaf),
+      "nraybvh": len(m.bvh_next),
     }
   )
   for f in dataclasses.fields(types.Model):
