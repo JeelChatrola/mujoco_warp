@@ -443,6 +443,49 @@ class SolverTest(parameterized.TestCase):
       mjw.forward(m, d)
     np.testing.assert_array_equal(d.qacc.numpy(), expected)
 
+  @parameterized.parameters(1, 2)
+  def test_ordered_gradient(self, nworld):
+    """Strided gradient sums skip sleeping trees and preserve unchanged worlds."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="Newton"><flag sleep="enable"/></option>
+        <worldbody>
+          <replicate count="7" offset=".3 0 0">
+            <body><freejoint/><geom size=".1"/></body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    m.opt.deterministic = types.DeterminismType.ATOMICS
+    ctx = solver.create_solver_context(m, d)
+    ctx.done.fill_(False)
+    ctx.state_changed_count.fill_(1)
+    awake = np.ones((nworld, m.ntree), dtype=np.int32)
+    awake[0, 1::2] = 0
+    d.tree_awake.assign(awake)
+    rng = np.random.default_rng(429)
+    for arr in (d.efc.Ma, d.qfrc_smooth, d.qfrc_constraint):
+      arr.assign(rng.normal(size=arr.shape).astype(np.float32))
+    expected = d.efc.Ma.numpy()[:, : m.nv] - d.qfrc_smooth.numpy() - d.qfrc_constraint.numpy()
+    expected[awake[:, m.dof_treeid.numpy()] == 0] = 0.0
+    ctx.grad.fill_(wp.inf)
+    ctx.grad_dot.fill_(wp.inf)
+    solver._launch_newton_gradient(m, d, ctx, ctx.state_changed_count, ctx.done, True)
+    np.testing.assert_array_equal(ctx.grad.numpy()[:, : m.nv], expected)
+    dot = np.sum(expected.astype(np.float64) ** 2, axis=1)
+    np.testing.assert_allclose(ctx.grad_dot.numpy(), dot, rtol=1e-6)
+    if nworld == 2:
+      self.assertNotEqual(ctx.grad_dot.numpy()[0], ctx.grad_dot.numpy()[1])
+
+    ctx.state_changed_count.zero_()
+    d.efc.Ma.fill_(wp.inf)
+    solver._launch_newton_gradient(m, d, ctx, ctx.state_changed_count, ctx.done, True)
+    np.testing.assert_array_equal(ctx.grad.numpy()[:, : m.nv], expected)
+    np.testing.assert_allclose(ctx.grad_dot.numpy(), dot, rtol=1e-6)
+
   def test_newton_decrement_termination(self):
     """Newton stops when only its local model predicts convergence."""
     solver_niter = wp.zeros(1, dtype=int)
