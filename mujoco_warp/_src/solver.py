@@ -3699,7 +3699,7 @@ def _update_gradient_h_incremental(
 
 
 @functools.lru_cache(maxsize=None)
-def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
+def _update_gradient_h_incremental_sparse_func(permuted: bool = False, ordered: bool = False):
   PERMUTED = permuted
 
   @wp.func
@@ -3729,6 +3729,7 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
     entries (same sqrt triangular-number decode as JTDACJ_sparse), replacing the
     serial nnz^2 loop that dominated this kernel.
     """
+    lanes = wp.block_dim() if wp.static(ordered) else wp.static(JTDAJ_THREADS_PER_GROUP)
     n_changes = quad_changed_count_in[worldid]
     for change_idx in range(slot, n_changes, slots_per_world):
       efcid = quad_changed_ids_in[worldid, change_idx]
@@ -3743,7 +3744,7 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
       rowadr = efc_J_rowadr_in[worldid, efcid]
       n_entries = rownnz * (rownnz + 1) // 2
 
-      for entry in range(lane, n_entries, wp.static(JTDAJ_THREADS_PER_GROUP)):
+      for entry in range(lane, n_entries, lanes):
         ii = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
         jj = entry - ii * (ii + 1) // 2
         Ji = efc_J_in[worldid, 0, rowadr + ii]
@@ -3755,21 +3756,24 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
           if wp.static(PERMUTED):
             colindi = h_perm[colindi]
             colindj = h_perm[colindj]
-          # the calling kernel's module options decide determinism
           hrow = wp.min(colindi, colindj)
           hcol = wp.max(colindi, colindj)
-          wp.atomic_add(ctx_h_out[worldid, hrow], hcol, h)  # kernel_analyzer: ignore[atomic]
+          if wp.static(ordered):
+            ctx_h_out[worldid, hrow, hcol] = ctx_h_out[worldid, hrow, hcol] + h
+          else:
+            wp.atomic_add(ctx_h_out[worldid, hrow], hcol, h)  # kernel_analyzer: ignore[atomic]
+      if wp.static(ordered):
+        tile_sync()
 
   return update_gradient_h_incremental_sparse_fn
 
 
 @cache_kernel
-def _update_gradient_h_incremental_sparse(max_records: int = 0, permuted: bool = False, deterministic: bool = False):
+def _update_gradient_h_incremental_sparse(permuted: bool = False, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
-  update_gradient_h_incremental_sparse_fn = _update_gradient_h_incremental_sparse_func(permuted)
+  update_gradient_h_incremental_sparse_fn = _update_gradient_h_incremental_sparse_func(permuted, deterministic)
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -7518,6 +7522,7 @@ def JTDACJ_sparse(
   module_options = {"enable_backward": False, "block_dim": block_dim}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    # The world solve needs no records. Tile-pool scatters still use atomic additions.
     module_options["deterministic_max_records"] = max_records
 
   curvature_terms, hessian_entry = elliptic_curvature_funcs(MAX_CONDIM, IS_DISCRETE)
@@ -7551,7 +7556,7 @@ def JTDACJ_sparse(
   ):
     """J'DJ and cone curvature of sparse constraint blocks (pool: into island groups' blocks)."""
     worldid, slot, lane = wp.tid()
-    if wp.static(ELLIPTIC):
+    if wp.static(ELLIPTIC or deterministic):
       lanes = wp.block_dim()
     else:
       lanes = wp.static(JTDAJ_THREADS_PER_GROUP)
@@ -7635,7 +7640,14 @@ def JTDACJ_sparse(
           if wp.static(PERMUTED):
             dof_row = h_perm[dof_row]
             dof_col = h_perm[dof_col]
-          wp.atomic_add(h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), hval)
+          row, col = wp.min(dof_row, dof_col), wp.max(dof_row, dof_col)
+          if wp.static(deterministic):
+            h_out[worldid, row, col] = h_out[worldid, row, col] + hval
+          else:
+            wp.atomic_add(h_out[worldid, row], col, hval)
+      if wp.static(deterministic):
+        # Finish this group before the next group can touch the same entries.
+        tile_sync()
 
   return kernel
 
@@ -8044,16 +8056,13 @@ def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
     max_condim = 3
     if elliptic and m.nmaxcondim > 3:
       max_condim = int(m.nmaxcondim)
-    threads_per_group = 1 if elliptic and wp.get_device().is_cpu else JTDAJ_THREADS_PER_GROUP
-    block_dim = threads_per_group if elliptic else m.block_dim.update_gradient_JTDAJ_sparse
-    jtdaj_kernel = JTDACJ_sparse(cone, max_condim, block_dim, 0, 0, is_discrete, permuted)
-    groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
-    if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
-      # a group adds the upper triangle over its row support, not over all dofs
-      support = m.max_efc_J_rownnz
-      entries_per_lane = ceil((support * (support + 1) // 2) / threads_per_group)
-      max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
-      jtdaj_kernel = JTDACJ_sparse(cone, max_condim, block_dim, 0, max_records, is_discrete, permuted, True)
+    det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+    # One block owns the entire world in deterministic mode. Consecutive constraint
+    # groups can overlap, but each upper-triangular entry within one group is unique.
+    threads_per_group = 1 if (elliptic or det_atomics) and wp.get_device().is_cpu else JTDAJ_THREADS_PER_GROUP
+    block_dim = threads_per_group if elliptic or det_atomics else m.block_dim.update_gradient_JTDAJ_sparse
+    jtdaj_kernel = JTDACJ_sparse(cone, max_condim, block_dim, 0, 0, is_discrete, permuted, det_atomics)
+    groups_per_world = 1 if det_atomics else jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
     jtdaj_inputs = [
       m.opt.impratio_invsqrt,
       m.h_perm,
@@ -8125,16 +8134,13 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
   if m.is_sparse:
     permuted = _use_h_perm(m)
-    inc_kernel = _update_gradient_h_incremental_sparse(0, permuted, False)
-    slots = jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
-    if det_atomics:
-      support = m.max_efc_J_rownnz
-      entries_per_lane = ceil((support * (support + 1) // 2) / JTDAJ_THREADS_PER_GROUP)
-      max_records = ceil(ctx.quad_changed_ids.shape[1] / slots) * entries_per_lane
-      inc_kernel = _update_gradient_h_incremental_sparse(max_records, permuted, True)
+    inc_kernel = _update_gradient_h_incremental_sparse(permuted, det_atomics)
+    slots = 1 if det_atomics else jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
+    lanes = 1 if det_atomics and wp.get_device().is_cpu else JTDAJ_THREADS_PER_GROUP
     wp.launch(
       inc_kernel,
-      dim=(d.nworld, slots, JTDAJ_THREADS_PER_GROUP),
+      dim=(d.nworld, slots, lanes),
+      block_dim=lanes if det_atomics else 0,
       inputs=[
         m.h_perm,
         d.efc.J_rownnz,
