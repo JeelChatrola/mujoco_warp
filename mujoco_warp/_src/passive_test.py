@@ -98,6 +98,70 @@ class PassiveTest(parameterized.TestCase):
     if nworld == 2 and not damper:
       self.assertFalse(np.allclose(d.qfrc_damper.numpy()[0], d.qfrc_damper.numpy()[1]))
 
+  def test_shared_actuator_lists(self):
+    """Interleaved targets with the same numeric id and initially zero terms."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="a" type="slide"/>
+            <joint name="b" type="slide" axis="0 1 0"/>
+            <joint name="c" type="slide" axis="1 0 0"/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="x"><joint joint="b" coef="1.5"/></fixed>
+          <fixed name="y"><joint joint="c" coef="-.5"/></fixed>
+        </tendon>
+        <actuator>
+          <motor joint="c" damping=".5"/>
+          <motor tendon="x" damping=".75"/>
+          <motor jointinparent="a" gear="-2" damping=".5 .125"/>
+          <motor joint="b" damping="1"/>
+          <motor tendon="x"/>
+          <motor joint="a"/>
+          <motor jointinparent="c" damping=".25"/>
+          <motor tendon="x" gear="-1.5" damping=".125 .25"/>
+          <motor joint="a" damping=".75"/>
+        </actuator>
+        <keyframe><key qvel=".25 2 -.5"/></keyframe>
+      </mujoco>""",
+      nworld=2,
+      keyframe=0,
+      batch_sizes={"actuator_gear": 2, "actuator_damping": 2, "actuator_dampingpoly": 2},
+    )
+    np.testing.assert_array_equal(m.jnt_actuatorlist.numpy(), [4, 7, 7, 9, 2, 5, 8, 0, 6])
+    np.testing.assert_array_equal(m.tendon_actuatorlist.numpy(), [3, 6, 6, 1, 4, 7])
+    np.testing.assert_array_equal(m.jnt_actuatorid.numpy(), mjm.jnt_actuatorid)
+    np.testing.assert_array_equal(m.tendon_actuatorid.numpy(), mjm.tendon_actuatorid)
+
+    damping = np.tile(mjm.actuator_damping, (2, 1))
+    poly = np.tile(mjm.actuator_dampingpoly, (2, 1, 1))
+    gear = np.tile(mjm.actuator_gear, (2, 1, 1))
+    damping[1, 4:6] = (1.75, 2.25)
+    poly[1, 5] = (0.25, 0.5)
+    gear[1, 4:6, 0] = (2.5, -0.5)
+    m.actuator_damping.assign(damping)
+    m.actuator_dampingpoly.assign(poly)
+    m.actuator_gear.assign(gear)
+    mjw.passive(m, d)
+    for world in range(2):
+      mjm.actuator_damping[:] = damping[world]
+      mjm.actuator_dampingpoly[:] = poly[world]
+      mjm.actuator_gear[:] = gear[world]
+      mujoco.mj_passive(mjm, mjd)
+      _assert_eq(d.qfrc_damper.numpy()[world], mjd.qfrc_damper, "damping")
+
+    # No shared targets should require no packed buffers.
+    mjm.actuator_damping[:] = 0
+    mjm.actuator_dampingpoly[:] = 0
+    mujoco.mj_setConst(mjm, mjd)
+    empty = mjw.put_model(mjm)
+    self.assertEqual(empty.jnt_actuatorlist.size, 0)
+    self.assertEqual(empty.tendon_actuatorlist.size, 0)
+
   @parameterized.parameters(1, 2)
   def test_actuator_damping(self, nworld):
     """Tests actuator damping contribution to joint and tendon damping."""

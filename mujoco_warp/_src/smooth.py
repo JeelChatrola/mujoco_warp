@@ -1691,8 +1691,7 @@ def _M(enable_sleep: bool = False):
     dof_parentid: wp.array[int],
     dof_treeid: wp.array[int],
     dof_armature: wp.array2d[float],
-    actuator_trntype: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
+    jnt_actuatorlist: wp.array[int],
     actuator_armature: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
     M_rownnz: wp.array[int],
@@ -1721,8 +1720,7 @@ def _M(enable_sleep: bool = False):
       jnt_actuatorid,
       dof_jntid,
       dof_armature,
-      actuator_trntype,
-      actuator_trnid,
+      jnt_actuatorlist,
       actuator_armature,
       actuator_gear,
       worldid,
@@ -1766,8 +1764,7 @@ def crb(m: Model, d: Data):
       m.dof_parentid,
       m.dof_treeid,
       m.dof_armature,
-      m.actuator_trntype,
-      m.actuator_trnid,
+      m.jnt_actuatorlist,
       m.actuator_armature,
       m.actuator_gear,
       m.M_rownnz,
@@ -1797,8 +1794,7 @@ def _tendon_armature(nM: int, enable_sleep: bool = False, deterministic: bool = 
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
     tendon_armature: wp.array2d[float],
-    actuator_trntype: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
+    tendon_actuatorlist: wp.array[int],
     actuator_armature: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
     M_rownnz: wp.array[int],
@@ -1812,7 +1808,7 @@ def _tendon_armature(nM: int, enable_sleep: bool = False, deterministic: bool = 
     worldid, tenid = wp.tid()
 
     armature = util_misc.tendon_armature_total(
-      tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, worldid, tenid
+      tendon_actuatorid, tendon_armature, tendon_actuatorlist, actuator_armature, actuator_gear, worldid, tenid
     )
     if armature == 0.0:
       return
@@ -1877,8 +1873,7 @@ def tendon_armature(m: Model, d: Data):
       m.ten_J_rowadr,
       m.ten_J_colind,
       m.tendon_armature,
-      m.actuator_trntype,
-      m.actuator_trnid,
+      m.tendon_actuatorlist,
       m.actuator_armature,
       m.actuator_gear,
       m.M_rownnz,
@@ -2799,8 +2794,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
     wrap_type: wp.array[int],
     wrap_objid: wp.array[int],
     wrap_prm: wp.array2d[float],
-    actuator_trntype: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
+    tendon_actuatorlist: wp.array[int],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
     actuator_armature: wp.array2d[float],
@@ -2843,8 +2837,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
       tendon_actuatorid,
       tendon_damping,
       tendon_dampingpoly,
-      actuator_trntype,
-      actuator_trnid,
+      tendon_actuatorlist,
       actuator_damping,
       actuator_dampingpoly,
       actuator_gear,
@@ -2880,7 +2873,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
 
     # ten_frc -= armature * tendon acceleration: reaction of the armature inertia
     armature = util_misc.tendon_armature_total(
-      tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, worldid, tenid
+      tendon_actuatorid, tendon_armature, tendon_actuatorlist, actuator_armature, actuator_gear, worldid, tenid
     )
     if armature != 0.0:
       # tendon acceleration: Jdot' * qvel + J' * qacc
@@ -3126,8 +3119,7 @@ def rne_postconstraint(
         m.wrap_type,
         m.wrap_objid,
         m.wrap_prm,
-        m.actuator_trntype,
-        m.actuator_trnid,
+        m.tendon_actuatorlist,
         m.actuator_damping,
         m.actuator_dampingpoly,
         m.actuator_armature,
@@ -3417,8 +3409,7 @@ def _tendon_bias(max_ten_J_rownnz: int, deterministic: bool = False):
     wrap_type: wp.array[int],
     wrap_objid: wp.array[int],
     wrap_prm: wp.array2d[float],
-    actuator_trntype: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
+    tendon_actuatorlist: wp.array[int],
     actuator_armature: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
     # Data in:
@@ -3435,7 +3426,7 @@ def _tendon_bias(max_ten_J_rownnz: int, deterministic: bool = False):
     worldid, tenid = wp.tid()
 
     armature = util_misc.tendon_armature_total(
-      tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, worldid, tenid
+      tendon_actuatorid, tendon_armature, tendon_actuatorlist, actuator_armature, actuator_gear, worldid, tenid
     )
     if armature == 0.0:
       return
@@ -3518,8 +3509,7 @@ def tendon_bias(m: Model, d: Data, qfrc: wp.array2d[float]):
       m.wrap_type,
       m.wrap_objid,
       m.wrap_prm,
-      m.actuator_trntype,
-      m.actuator_trnid,
+      m.tendon_actuatorlist,
       m.actuator_armature,
       m.actuator_gear,
       d.qvel,

@@ -799,6 +799,26 @@ def _lowest_common_ancestor(body_parentid: np.ndarray, body1: int, body2: int) -
   return int(body1)
 
 
+def _shared_actuators(mjm: mujoco.MjModel, joint: bool) -> np.ndarray:
+  """Pack row offsets and actuator ids for multiply driven joints or tendons."""
+  targets = mjm.jnt_actuatorid if joint else mjm.tendon_actuatorid
+  if not np.any(targets < -1):
+    return np.empty(0, dtype=np.int32)
+
+  trn = mujoco.mjtTrn
+  kind = mjm.actuator_trntype
+  mask = (kind == trn.mjTRN_JOINT) | (kind == trn.mjTRN_JOINTINPARENT) if joint else kind == trn.mjTRN_TENDON
+  # Retain even currently zero terms. Gears and polynomial coefficients can vary across worlds.
+  ids = np.flatnonzero(mask)
+  ids = ids[targets[mjm.actuator_trnid[ids, 0]] < -1]
+  rows = mjm.actuator_trnid[ids, 0]
+  offsets = np.empty(len(targets) + 1, dtype=np.int32)
+  offsets[0] = len(offsets)
+  offsets[1:] = len(offsets) + np.cumsum(np.bincount(rows, minlength=len(targets)))
+  # A stable sort preserves the accumulation order of the actuator scan.
+  return np.concatenate((offsets, ids[np.argsort(rows, kind="stable")].astype(np.int32)))
+
+
 def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) -> types.Model:
   """Creates a model on device.
 
@@ -1022,6 +1042,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   m.island_tree_nv = _island_tree_nv(mjm.tree_dofnum)
   m.nv_pad = _get_padded_sizes(mjm, 0)[1]
+  m.jnt_actuatorlist = _shared_actuators(mjm, joint=True)
+  m.tendon_actuatorlist = _shared_actuators(mjm, joint=False)
   m.nacttrnbody = (mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY).sum()
   m.nsensortaxel = mjm.mesh_vertnum[mjm.sensor_objid[mjm.sensor_type == mujoco.mjtSensor.mjSENS_TACTILE]].sum()
   # rangefinder ray counts (1 per site sensor, width * height per camera sensor)
@@ -2353,6 +2375,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   sizes = {f.name: getattr(m, f.name) for f in dataclasses.fields(types.Model) if f.type is int}
   sizes.update(
     {
+      "njnt_actuatorlist": len(m.jnt_actuatorlist),
+      "ntendon_actuatorlist": len(m.tendon_actuatorlist),
       "nbody_branches": len(m.body_branches),
       "nbranch_start": len(m.body_branch_start),
       "nbodyfree": sum(body_is_free),

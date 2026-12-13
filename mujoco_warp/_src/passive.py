@@ -34,7 +34,6 @@ from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
-from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import TendonType
 from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import mat63
@@ -247,8 +246,7 @@ def _spring_damper_dof_passive(
   jnt_stiffnesspoly: wp.array2d[wp.vec2],
   dof_damping: wp.array2d[float],
   dof_dampingpoly: wp.array2d[wp.vec2],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
+  jnt_actuatorlist: wp.array[int],
   actuator_damping: wp.array2d[float],
   actuator_dampingpoly: wp.array2d[wp.vec2],
   actuator_gear: wp.array2d[wp.spatial_vector],
@@ -279,13 +277,11 @@ def _spring_damper_dof_passive(
     dof_damping_id = worldid % dof_damping.shape[0]
     dof_dampingpoly_id = worldid % dof_dampingpoly.shape[0]
     act_damping, act_dpoly = util_misc.actuator_target_damping(
-      actuator_trntype,
-      actuator_trnid,
       actuator_damping,
       actuator_dampingpoly,
       actuator_gear,
+      jnt_actuatorlist,
       worldid,
-      ObjType.JOINT,
       jntid,
       jnt_actuatorid[jntid],
     )
@@ -402,8 +398,7 @@ def _spring_damper_tendon_passive(max_ten_J_rownnz: int, deterministic: bool = F
     tendon_damping: wp.array2d[float],
     tendon_dampingpoly: wp.array2d[wp.vec2],
     tendon_lengthspring: wp.array2d[wp.vec2],
-    actuator_trntype: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
+    tendon_actuatorlist: wp.array[int],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
     actuator_gear: wp.array2d[wp.spatial_vector],
@@ -437,8 +432,7 @@ def _spring_damper_tendon_passive(max_ten_J_rownnz: int, deterministic: bool = F
         tendon_actuatorid,
         tendon_damping,
         tendon_dampingpoly,
-        actuator_trntype,
-        actuator_trnid,
+        tendon_actuatorlist,
         actuator_damping,
         actuator_dampingpoly,
         actuator_gear,
@@ -7030,8 +7024,7 @@ def passive(m: Model, d: Data, efm_con: Optional[tuple] = None):
       m.jnt_stiffnesspoly,
       m.dof_damping,
       m.dof_dampingpoly,
-      m.actuator_trntype,
-      m.actuator_trnid,
+      m.jnt_actuatorlist,
       m.actuator_damping,
       m.actuator_dampingpoly,
       m.actuator_gear,
@@ -7058,8 +7051,7 @@ def passive(m: Model, d: Data, efm_con: Optional[tuple] = None):
       m.tendon_damping,
       m.tendon_dampingpoly,
       m.tendon_lengthspring,
-      m.actuator_trntype,
-      m.actuator_trnid,
+      m.tendon_actuatorlist,
       m.actuator_damping,
       m.actuator_dampingpoly,
       m.actuator_gear,
