@@ -3889,7 +3889,7 @@ def _efc_contact_init_flex(
   return kernel
 
 
-# lanes per contact in _efc_contact_jac_sparse
+# The shuffle mask and width in _sum_contact_lanes use this same group size.
 _CONTACT_JAC_LANES = 8
 
 
@@ -3908,14 +3908,56 @@ def _dof_chain_advance(dof_parentid: wp.array[int], da1: int, da2: int, n: int) 
   return da1, da2
 
 
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__)
+  // Only the eight lanes of this contact are guaranteed to execute this row.
+  unsigned int mask = 0xffu << (threadIdx.x & 24u);
+  // Match the three 13-bit exponent bins used by Warp for float reductions.
+  // A lane one or two bins below the largest contributes only the part
+  // representable in the retained bins. The other lanes contribute zero.
+  int exponent = (__float_as_uint(value) >> 23) & 255u;
+  int bin = (254 - exponent) / 13;
+  int top = bin;
+  for (int stride = 4; stride; stride >>= 1)
+    top = min(top, __shfl_xor_sync(mask, top, stride, 8));
+  if (bin >= top + 3) {
+    value = 0.0f;
+  } else if (bin > top) {
+    float upper = 0.0f;
+    // A float at 1.5 * 2^(113 - 13*top) has the spacing of the last bin.
+    // Set a guard bit before rounding so ties round away from zero.
+    float lower_scale = __uint_as_float(((240 - 13 * top) << 23) | 0x400000);
+    if (bin == top + 1) {
+      float scale = lower_scale * 8192.0f;
+      float guarded = __uint_as_float(__float_as_uint(value) | 1u);
+      upper = __fsub_rn(__fadd_rn(scale, guarded), scale);
+      value -= upper;
+    }
+    float guarded = __uint_as_float(__float_as_uint(value) | 1u);
+    value = upper + __fsub_rn(__fadd_rn(lower_scale, guarded), lower_scale);
+  }
+  // All retained terms fit in a double, including three bits for the sum.
+  double sum = value;
+  sum += __shfl_down_sync(mask, sum, 4, 8);
+  sum += __shfl_down_sync(mask, sum, 2, 8);
+  sum += __shfl_down_sync(mask, sum, 1, 8);
+  return static_cast<float>(sum);
+#else
+  return value;
+#endif
+"""
+)
+def _sum_contact_lanes(value: float) -> float: ...
+
+
 @cache_kernel
-def _efc_contact_jac_sparse(cone_type: types.ConeType, nmaxdim: int, max_records: int = 0, deterministic: bool = False):
+def _efc_contact_jac_sparse(cone_type: types.ConeType, nmaxdim: int, lanes: int, deterministic: bool = False):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   vecdim = wp.types.vector(length=nmaxdim, dtype=float)
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
 
   # Lane k of a contact computes the k-th nonzero for all of the contact's rows, so lanes write
   # consecutive addresses; one thread per row would scatter every store across sectors.
@@ -3951,9 +3993,9 @@ def _efc_contact_jac_sparse(cone_type: types.ConeType, nmaxdim: int, max_records
     efc_Jqvel_out: wp.array2d[float],
   ):
     tid = wp.tid()
-    lane = tid % _CONTACT_JAC_LANES
+    lane = tid % wp.static(lanes)
 
-    for conid in range(tid / _CONTACT_JAC_LANES, wp.min(nacon_in[0], naconmax_in), ncontact_per_pass):
+    for conid in range(tid / wp.static(lanes), wp.min(nacon_in[0], naconmax_in), ncontact_per_pass):
       efcid0 = contact_efc_address_in[conid, 0]
       if efcid0 < 0:
         continue
@@ -3962,7 +4004,7 @@ def _efc_contact_jac_sparse(cone_type: types.ConeType, nmaxdim: int, max_records
 
       # all rows of a contact share the same nonzeros
       rownnz = efc_J_rownnz_in[worldid, efcid0]
-      if lane >= rownnz:
+      if wp.static(not deterministic) and lane >= rownnz:
         continue
 
       condim = condim_in[conid]
@@ -3981,9 +4023,9 @@ def _efc_contact_jac_sparse(cone_type: types.ConeType, nmaxdim: int, max_records
       da2 = int(body_dofadr[body2] + body_dofnum[body2] - 1)
       da1, da2 = _dof_chain_advance(dof_parentid, da1, da2, lane)
 
-      # per-lane partial sums, so a lane issues one atomic per row rather than one per nonzero
+      # Keep even empty lanes in the group for the final deterministic shuffle.
       Jqvel = vecdim()
-      for nnz in range(lane, rownnz, _CONTACT_JAC_LANES):
+      for nnz in range(lane, rownnz, wp.static(lanes)):
         dofid = wp.max(da1, da2)
         # Common ancestors are excluded by the merged DOF traversal.
         offset = wp.where(da1 == dofid, offset1, offset2)
@@ -4039,14 +4081,21 @@ def _efc_contact_jac_sparse(cone_type: types.ConeType, nmaxdim: int, max_records
           efc_J_out[worldid, 0, sparseid] = J
           Jqvel[dimid] += J * qvel
 
-        if nnz + _CONTACT_JAC_LANES < rownnz:
-          da1, da2 = _dof_chain_advance(dof_parentid, da1, da2, _CONTACT_JAC_LANES)
+        if nnz + wp.static(lanes) < rownnz:
+          da1, da2 = _dof_chain_advance(dof_parentid, da1, da2, wp.static(lanes))
 
       for dimid in range(nmaxdim):
         efcid = contact_efc_address_in[conid, dimid]
         if efcid >= 0:
-          # rows are zeroed by _efc_contact_init
-          wp.atomic_add(efc_Jqvel_out, worldid, efcid, Jqvel[dimid])
+          if wp.static(deterministic):
+            value = Jqvel[dimid]
+            if wp.static(lanes > 1):
+              value = _sum_contact_lanes(value)
+            if lane == 0:
+              efc_Jqvel_out[worldid, efcid] = value
+          else:
+            # The deterministic kernel above uses one writer per row.
+            wp.atomic_add(efc_Jqvel_out, worldid, efcid, Jqvel[dimid])  # kernel_analyzer: ignore[atomic]
 
   return kernel
 
@@ -6976,10 +7025,14 @@ def _make_rows(
             ],
           )
         else:
-          max_records = ((d.naconmax + ncontact_stride - 1) // ncontact_stride) * nmaxdim if det_atomics else 0
+          # CUDA shuffles require complete groups. A single lane owns the whole
+          # contact on CPU and when a custom block size would split a group.
+          lanes = _CONTACT_JAC_LANES
+          if det_atomics and (d.nacon.device.is_cpu or m.block_dim.contact_jac_sparse % lanes):
+            lanes = 1
           wp.launch(
-            _efc_contact_jac_sparse(m.opt.cone, nmaxdim, max_records, det_atomics),
-            dim=ncontact_stride * _CONTACT_JAC_LANES,
+            _efc_contact_jac_sparse(m.opt.cone, nmaxdim, lanes, det_atomics),
+            dim=ncontact_stride * lanes,
             block_dim=m.block_dim.contact_jac_sparse,
             inputs=[
               m.body_rootid,
