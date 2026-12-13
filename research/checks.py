@@ -16,8 +16,10 @@
 """Extra checks for the evaluation branch, run by benchmark.py --verify."""
 
 import argparse
+import gc
 import itertools
 import json
+import weakref
 from pathlib import Path
 
 import mujoco
@@ -28,6 +30,7 @@ from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 
 import mujoco_warp as mjw
+from mujoco_warp._src import render_optix
 from mujoco_warp._src.types import vec6
 from mujoco_warp.test_data.collision_sdf.utils import register_sdf_plugins
 
@@ -227,9 +230,21 @@ def _wedge():
     yield _distances(m, d, planes, delta, Rotation.identity(), offset)
 
 
-def _mixed():
-  n = 2048
-  rng = np.random.default_rng(38917)
+def _box_grid():
+  box = np.array(list(itertools.product((-1, 1), repeat=3))) * [0.15, 0.075, 0.05]
+  grid = np.array(list(itertools.product(range(1, 13), repeat=3)))
+  delta = np.vstack(([[0.29992, 0, 0], [0.30008, 0, 0]], grid * 0.001, grid * 0.0001))
+  m, d = _pair(box, box, len(delta))
+  yield _distances(m, d, _planes(box, box), delta, Rotation.identity(), [0.0, 0.0, 0.0])
+
+
+def _mixed(name):
+  seed = {"mixed": 38917, "extended": 5652343, "near_contact": 90098}[name]
+  rng = np.random.default_rng(seed)
+  if name == "mixed":
+    n, angles = 2048, (0.0, np.pi / 2, 1e-4, 0.2546, 1.02)
+  else:
+    n, angles = 4096, (0.0, np.pi / 2, 2e-5, 5e-4, 0.023, 0.8776, 1.388, 1.55)
   v = WEDGE - WEDGE.mean(0)
   box = np.array(list(itertools.product((-1, 1), repeat=3))) * [0.15, 0.075, 0.05]
   p = rng.normal(size=(20, 3)) * 0.075
@@ -237,7 +252,7 @@ def _mixed():
   pairs = [(v, v, 0), (p, p, 0), (box, box, 0), (box, box, 2), (box, v, 1), (p, v, 0), (v, box, 0), (box, p, 1)]
   for a, b, boxes in pairs:
     m, d = _pair(a, b, n, boxes)
-    for angle in (0.0, np.pi / 2, 1e-4, 0.2546, 1.02):
+    for angle in angles:
       axis = np.array([1.0, 0.0, 0.0]) if angle >= 1.5 else np.array([2.0, 3.0, 1.0]) / np.sqrt(14)
       rotation = Rotation.from_rotvec(angle * axis)
       planes = _planes(a, rotation.apply(b))
@@ -247,30 +262,41 @@ def _mixed():
       direction[n // 4 : n // 2] = normal[np.arange(n // 4) % len(normal)]
       direction /= np.linalg.norm(direction, axis=1, keepdims=True)
       radius = 1.0 / np.max((direction @ normal.T) / -offset, axis=1)
-      amount = rng.uniform(-0.12, 0.0004, n)
-      for i, fixed in enumerate((0.00015, -0.00008, -0.000003, 0.000003, 0.0)):
-        amount[i::8] = fixed
+      if name == "near_contact":
+        amount = rng.uniform(-1e-5, 1e-5, n)
+        amount[:128], amount[128:256], amount[256:512] = 1e-7, 2.5e-7, 7.5e-7
+        amount[512:640], amount[640:768], amount[768:1024] = -1e-7, -2.5e-7, -7.5e-7
+      else:
+        amount = rng.uniform(-0.12, 0.0004, n)
+        offsets = (0.00015, -0.00008, -3e-6, 3e-6, 0.0) if name == "mixed" else (0.0001, -0.00008, -3e-5, 3e-5, -1.2e-6)
+        for i, fixed in enumerate(offsets):
+          amount[i::8] = fixed
       yield _distances(m, d, planes, (radius + amount)[:, None] * direction, rotation, [0.0, 0.0, 0.0])
 
 
 def _convex(name, out, baseline):
   path = out / f"{name}.npy"
-  cases = _wedge if name == "wedge" else _mixed
-  expected, actual = np.vstack(list(cases())).T
+  cases = {"wedge": _wedge, "box_grid": _box_grid}
+  rows = cases[name]() if name in cases else _mixed(name)
+  expected, actual = np.vstack(list(rows)).T
   if baseline:
     np.save(path, actual)
     return
   ref = np.load(path)
-  inside = expected < -1e-5
-  outside = expected > 1e-5
+  tol = 1e-6 if name == "near_contact" else 1e-5
+  inside = expected < -tol
+  outside = expected > tol
   changed = np.abs(actual - ref) > 1e-6
   worse = changed & (expected <= 0) & (np.abs(actual - expected) > np.abs(ref - expected) + 1e-6)
   if not np.isfinite(actual).all() or worse.any() or np.any(actual[outside] < 0):
     raise RuntimeError(f"Depth regression in {name}")
-  if name == "wedge":
-    np.testing.assert_allclose(actual[inside], expected[inside], atol=1e-5, rtol=0)
+  if name in ("wedge", "box_grid"):
+    np.testing.assert_allclose(actual[inside], expected[inside], atol=tol, rtol=0)
   return dict(
     placements=len(ref),
+    penetration_threshold=tol,
+    base_false_overlaps=int((outside & (ref < 0)).sum()),
+    patch_false_overlaps=int((outside & (actual < 0)).sum()),
     penetrating=int(inside.sum()),
     changed=int(changed.sum()),
     closer=int((changed & (np.abs(actual - expected) < np.abs(ref - expected))).sum()),
@@ -280,6 +306,49 @@ def _convex(name, out, baseline):
     patch_depth_errors=int((inside & (np.abs(actual - expected) > 1e-5)).sum()),
     max_abs_depth_error=float(np.max(np.abs(actual[inside] - expected[inside]))),
   )
+
+
+def _optix(out, baseline):
+  """Repeatedly render and drop the context while Python cycle collection is paused."""
+  if render_optix.get_wo() is None:
+    return {"skipped": "warp-optix unavailable"}
+  model = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <worldbody>
+        <light pos="0 0 2"/>
+        <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1"/>
+        <geom size=".2" rgba="1 0 0 1"/>
+      </worldbody>
+    </mujoco>""")
+  host = mujoco.MjData(model)
+  mujoco.mj_forward(model, host)
+  m, d = mjw.put_model(model), mjw.put_data(model, host, nworld=1)
+
+  def render():
+    rc = mjw.create_render_context(model, cam_res=(320, 240), render_rgb=True, render_depth=True, backend="optix")
+    refs = weakref.ref(rc), weakref.ref(rc.optix)
+    mjw.render(m, d, rc)
+    wp.synchronize()
+    return refs
+
+  render()
+  gc.collect()
+  enabled = gc.isenabled()
+  gc.disable()
+  try:
+    refs = [render() for _ in range(8)]
+    counts = [sum(ref() is not None for ref in group) for group in zip(*refs, strict=True)]
+  finally:
+    if enabled:
+      gc.enable()
+    gc.collect()
+  path = out / "optix.json"
+  if baseline:
+    path.write_text(json.dumps(counts))
+    return
+  if any(counts):
+    raise RuntimeError(f"OptiX context retained after rendering: {counts}")
+  return dict(renders=len(refs), base_retained=json.loads(path.read_text()), patch_retained=counts)
 
 
 def main():
@@ -300,8 +369,9 @@ def main():
     report[str(name)] = _rays(name, args.output, args.baseline)
   for name in ("torus", "torus-die", "gripper-64"):
     report[name] = _determinism(name, args.output, args.baseline)
-  for name in ("wedge", "mixed"):
+  for name in ("wedge", "box_grid", "mixed", "extended", "near_contact"):
     report[name] = _convex(name, args.output, args.baseline)
+  report["optix"] = _optix(args.output, args.baseline)
   if not args.baseline:
     (args.output / "checks.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(args.output / "checks.json")

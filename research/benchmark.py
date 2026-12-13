@@ -91,6 +91,8 @@ def _summarize(out, name):
   results = [json.loads((path / f"{name}.json").read_text()) for path in paths]
   states = [path / f"{name}.npz" for path in paths]
   count, diff = _diff(states[0], states[1])
+  if CASES[name].readback and diff:
+    raise RuntimeError(f"Readback mismatch in {name}: {diff}")
   record = {
     "case": asdict(CASES[name]),
     "fields_checked": count,
@@ -105,7 +107,9 @@ def _summarize(out, name):
     record[label + "_ms"] = times
     record[label + "_median_ms"] = statistics.median(times)
     if "wall_ms" in results[i]:
-      record[label + "_wall_median_ms"] = statistics.median(results[i]["wall_ms"] + results[j]["wall_ms"])
+      wall = results[i]["wall_ms"] + results[j]["wall_ms"]
+      record[label + "_wall_ms"] = wall
+      record[label + "_wall_median_ms"] = statistics.median(wall)
   record["speedup"] = record["base_median_ms"] / record["patch_median_ms"]
   print(f"{name:18} {record['speedup']:8.2f}x, {len(diff)}/{count} final fields differ")
   return record
