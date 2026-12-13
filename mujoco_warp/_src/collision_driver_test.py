@@ -1253,6 +1253,43 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(pos, mjd.contact.pos[:ncon], atol=1e-4)
     np.testing.assert_allclose(normal, mjd.contact.frame[:ncon, :3], atol=1e-4)
 
+  @parameterized.parameters(1, 2)
+  def test_mesh_mesh_edge_penetration(self, nworld):
+    """An EPA starting face through the origin can hide a genuine overlap."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <option cone="elliptic"/>
+          <asset>
+            <mesh name="wedge" vertex=".02 .08 -.08  .22 .08 .02  -.18 .08 .02  -.08 -.12 .02  .02 -.12 .02"/>
+          </asset>
+          <worldbody>
+            <body><freejoint/><geom type="mesh" mesh="wedge" gap=".01"/></body>
+            <body pos=".32 0 0"><freejoint/><geom type="mesh" mesh="wedge" gap=".01"/></body>
+          </worldbody>
+        </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos = d.qpos.numpy()
+    if nworld == 2:
+      qpos[1, 7] = 0.401  # separated, but still in the gap
+      d.qpos.assign(qpos)
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    mjw.fwd_position(m, d)
+
+    ncon = int(d.nacon.numpy()[0])
+    worldids = d.contact.worldid.numpy()[:ncon]
+    distances = d.contact.dist.numpy()[:ncon]
+    for w in range(nworld):
+      ref = mujoco.MjData(mjm)
+      ref.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, ref)
+      self.assertEqual(ref.ncon, 1)
+      self.assertEqual(ref.contact.dist[0] < 0, w == 0)
+      np.testing.assert_allclose(distances[worldids == w], ref.contact.dist, atol=1e-5)
+
   def test_mesh_mesh_common_translation(self):
     """Test collision against translation."""
     vertices = np.array(
