@@ -1945,6 +1945,10 @@ class Model:
     sensor_contact_sorted: any contact sensors reduce by minimum distance or maximum force
     sensor_contact_netforce: any contact sensors accumulate the net force
     sensor_contact_maxslot: maximum number of output slots requested by a contact sensor
+    sensor_touch_bybody: indices in sensor_touch_adr for each contact body
+    sensor_contact_pos_bybody: indices in sensor_contact_pos_adr for each contact body
+    sensor_contact_vel_bybody: indices in sensor_contact_vel_adr for each contact body
+    sensor_contact_acc_bybody: indices in sensor_contact_acc_adr for each contact body
     sensor_contact_pos_adr: addresses for position contact sensors (nsensor_contact_pos,)
     sensor_contact_vel_adr: addresses for velocity contact sensors (nsensor_contact_vel,)
     sensor_contact_acc_adr: addresses for acceleration contact sensors (nsensor_contact_acc,)
@@ -2604,6 +2608,10 @@ class Model:
   sensor_contact_sorted: bool
   sensor_contact_netforce: bool
   sensor_contact_maxslot: int
+  sensor_touch_bybody: array("nbody", "nsensor_touch_bybody", int)
+  sensor_contact_pos_bybody: array("nbody", "nsensor_contact_pos_bybody", int)
+  sensor_contact_vel_bybody: array("nbody", "nsensor_contact_vel_bybody", int)
+  sensor_contact_acc_bybody: array("nbody", "nsensor_contact_acc_bybody", int)
   sensor_contact_pos_adr: array("nsensor_contact_pos", int)
   sensor_contact_vel_adr: array("nsensor_contact_vel", int)
   sensor_contact_acc_adr: array("nsensor_contact_acc", int)
