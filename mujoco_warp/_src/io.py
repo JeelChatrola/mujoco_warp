@@ -1496,24 +1496,25 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         body_subtree_treeid[i] = int(dyn[0])
   m.body_subtree_treeid = body_subtree_treeid
 
-  # branch-based traversal data
-  children_count = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody)
-  ancestor_chain = lambda b: ancestor_chain(mjm.body_parentid[b]) + [b] if b else []
-  branches = [ancestor_chain(l) for l in np.where(children_count[1:] == 0)[0] + 1]
-  m.nbranch = len(branches)
-
-  body_branches = []
-  body_branch_start = []
-  offset = 0
-
-  for branch in branches:
-    body_branches.extend(branch)
-    body_branch_start.append(offset)
-    offset += len(branch)
-  body_branch_start.append(offset)
-
-  m.body_branches = np.array(body_branches, dtype=int)
-  m.body_branch_start = np.array(body_branch_start, dtype=int)
+  # Bodies are in depth-first order. Each visit replaces only the last
+  # body of the current path. Copy the path once at each leaf, omitting world.
+  leaf = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody) == 0
+  leaf[0] = False
+  m.nbranch = int(np.count_nonzero(leaf))
+  m.body_branch_start = np.zeros(m.nbranch + 1, dtype=np.int32)
+  np.cumsum(body_depth[leaf], out=m.body_branch_start[1:])
+  if m.nbranch == mjm.nbody - 1:
+    m.body_branches = np.arange(1, mjm.nbody, dtype=np.int32)
+  else:
+    path = np.empty(body_depth.max(), dtype=np.int32)
+    m.body_branches = np.empty(m.body_branch_start[-1], dtype=np.int32)
+    offset = 0
+    for i in range(1, mjm.nbody):
+      depth = body_depth[i]
+      path[depth - 1] = i
+      if leaf[i]:
+        m.body_branches[offset : offset + depth] = path[:depth]
+        offset += depth
   m.kinematics_lanes = _kinematics_lanes(mjm)
 
   m.mocap_bodyid = np.arange(mjm.nbody)[mjm.body_mocapid >= 0]
