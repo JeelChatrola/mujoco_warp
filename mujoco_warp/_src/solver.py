@@ -4311,7 +4311,8 @@ def _update_gradient_grad(stable_fast: bool, enable_sleep: bool = False, determi
         if state_changed_count_in[worldid] == 0:
           return
       local_sum = wp.vec4l()
-      for col in range(dofid, qfrc_smooth_in.shape[1], wp.block_dim()):
+      # The discrete solver pads its smooth force and Ma buffers beyond nv.
+      for col in range(dofid, dof_treeid.shape[0], wp.block_dim()):
         if wp.static(enable_sleep):
           if tree_awake_in[worldid, dof_treeid[col]] == 0:
             ctx_grad_out[worldid, col] = 0.0
