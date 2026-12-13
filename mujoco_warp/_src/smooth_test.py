@@ -422,7 +422,10 @@ class SmoothTest(parameterized.TestCase):
   @parameterized.parameters(1, 2)
   def test_kinematics_lanes(self, nworld):
     """Tests kinematics with lanes; on the CPU, lanes only cooperate with blocks enabled."""
-    with mock.patch.object(wp.config, "enable_cpu_blocks", True):
+    cpu = wp.get_device().is_cpu
+    if cpu and not hasattr(wp.config, "enable_cpu_blocks"):
+      self.skipTest("This Warp version does not support cooperating CPU blocks.")
+    with mock.patch.object(wp.config, "enable_cpu_blocks", True) if cpu else contextlib.nullcontext():
       mjm, _, m, d = test_data.fixture(
         xml="""
         <mujoco>
