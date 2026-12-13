@@ -21,7 +21,7 @@ import json
 import sys
 from pathlib import Path
 
-SUITES = ("steps", "stress", "setup", "cpu", "large", "topology")
+SUITES = ("steps", "stress", "setup", "cpu", "large", "topology", "overrides")
 MEASURES = ("median_us", "min_us", "max_us", "wall_us", "peak_host_bytes", "live_pool_bytes", "requested_bytes")
 
 

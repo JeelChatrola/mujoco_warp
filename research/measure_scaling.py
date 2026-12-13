@@ -73,6 +73,7 @@ CASES = {
     "blocks": [(n, 1) for n in (1, 128, 512, 1024)],
     "model": [(n, 1) for n in (16, 512, 1024)],
   },
+  "overrides": {"overrides": [(n, 1) for n in (256, 513, 720, 1024, 2048, 4096)]},
   "topology": {
     "pile": [(n, 1) for n in (128, 720, 1024, 2048, 4096)],
     "branches": [(n, 1) for n in (4, 128, 384)],
@@ -133,6 +134,21 @@ def allocate(fn, verify, repeats):
 
 def topology(name, n):
   """All pairs eligible, or many branches sharing a deep trunk."""
+  if name == "overrides":
+    last = n - 1
+    first = str(0).zfill(len(str(n)))
+    second = str(1).zfill(len(str(n)))
+    return mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option solver="CG" jacobian="sparse"/>
+        <size memory="128M"/>
+        <worldbody>
+          <replicate count="{n}" offset=".021 0 0"><body><freejoint/><geom name="g" size=".01"/></body></replicate>
+        </worldbody>
+        <contact><pair geom1="g{first}" geom2="g{second}" condim="6"/></contact>
+        <sensor><distance geom1="g{last}" geom2="g{second}" cutoff="1"/></sensor>
+      </mujoco>
+    """)
   if name == "pile":
     return mujoco.MjModel.from_xml_string(f"""
       <mujoco>
@@ -160,11 +176,11 @@ def topology(name, n):
 
 
 def setup(name, n, worlds, repeats, temp):
-  if name in ("pile", "branches"):
+  if name in ("pile", "branches", "overrides"):
     model = topology(name, n)
 
     def check(m):
-      if name == "pile":
+      if name in ("pile", "overrides"):
         assert sum(m.geom_pair_type_count) == n * (n - 1) // 2
         assert m.max_efc_J_rownnz == 12
       return snapshot(
