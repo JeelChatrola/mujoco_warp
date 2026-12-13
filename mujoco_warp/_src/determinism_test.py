@@ -390,7 +390,6 @@ _CONTACT_CASES = (
     covers=(
       "constraint._efc_contact_jac_sparse",
       "passive._qfrc_adhesion",
-      "sensor._contact_match_builder",
       "sensor._sensor_touch",
       "smooth._cfrc_ext_contact",
       "smooth._transmission_body_moment",

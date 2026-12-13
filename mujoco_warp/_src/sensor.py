@@ -59,6 +59,7 @@ from mujoco_warp._src.util_misc import inside_geom
 from mujoco_warp._src.util_misc import poly_potential
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
+from mujoco_warp._src.warp_util import tile_sync
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -2988,16 +2989,23 @@ def _check_match(body_parentid: wp.array[int], body: int, geom: int, objtype: in
   return False
 
 
-@cache_kernel
-def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+@wp.func
+def _contact_key(cid: int, reverse: bool) -> int:
+  # Map valid array indices to signed keys in contact order. The low bit
+  # stores direction and INT_MAX stays available as an empty sentinel.
+  return (cid - 0x40000000) * 2 + int(reverse)
 
-  @wp.kernel(module="unique", module_options=module_options)
+
+@wp.func
+def _contact_id(key: int) -> int:
+  return (key >> 1) + 0x40000000
+
+
+@cache_kernel
+def _contact_match_builder(warn_overflow: int, ordered: bool):
+  @wp.kernel(module="unique", enable_backward=False)
   def _contact_match(
     # Model:
-    opt_cone: int,
     opt_contact_sensor_maxmatch: int,
     body_parentid: wp.array[int],
     geom_bodyid: wp.array[int],
@@ -3007,21 +3015,13 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     sensor_objid: wp.array[int],
     sensor_reftype: wp.array[int],
     sensor_refid: wp.array[int],
-    sensor_intprm: wp.array2d[int],
     # Data in:
     site_xpos_in: wp.array2d[wp.vec3],
     site_xquat_in: wp.array2d[wp.quat],
-    contact_dist_in: wp.array[float],
     contact_pos_in: wp.array[wp.vec3],
-    contact_frame_in: wp.array[wp.mat33],
-    contact_friction_in: wp.array[vec5],
-    contact_dim_in: wp.array[int],
     contact_geom_in: wp.array[wp.vec2i],
-    contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
     contact_type_in: wp.array[int],
-    contact_adhesion_in: wp.array[float],
-    efc_force_in: wp.array2d[float],
     nacon_in: wp.array[int],
     # In:
     contact_body_in: wp.array[wp.vec2i],
@@ -3033,7 +3033,6 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     # Out:
     sensor_contact_nmatch_out: wp.array2d[int],
     sensor_contact_matchid_out: wp.array3d[int],
-    sensor_contact_criteria_out: wp.array3d[float],
   ):
     contactsensorid, contactid = wp.tid()
 
@@ -3060,7 +3059,6 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     objid = sensor_objid[sensorid]
     reftype = sensor_reftype[sensorid]
     refid = sensor_refid[sensorid]
-    reduce = sensor_intprm[sensorid, 1]
 
     # site filter
     if objtype == ObjType.SITE:
@@ -3112,7 +3110,8 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
         if not match22:
           dir = -1.0
 
-    contactmatchid = wp.atomic_add(sensor_contact_nmatch_out[worldid], contactsensorid, 1)
+    # Only the count and overflow flag depend on this counter in ordered mode.
+    contactmatchid = wp.atomic_add(sensor_contact_nmatch_out[worldid], contactsensorid, 1)  # kernel_analyzer: ignore[atomic]
 
     if contactmatchid >= opt_contact_sensor_maxmatch:
       if wp.static(bool(warn_overflow & OverflowType.CONTACT_MATCH)):
@@ -3121,40 +3120,29 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
           "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.CONTACT_MATCH (or = 0 for all)\n",
           opt_contact_sensor_maxmatch,
         )
-      wp.atomic_or(overflow_out, worldid, OverflowType.CONTACT_MATCH)
-      return
+      wp.atomic_or(overflow_out, worldid, OverflowType.CONTACT_MATCH)  # kernel_analyzer: ignore[atomic]
 
-    # Count every match and report overflow against the configured limit, even
-    # when an unreduced sensor only needs to store its first few contacts.
-    if contactmatchid >= sensor_contact_matchid_out.shape[2]:
-      return
-
-    # Keep direction attached to the ID through sorting without a second payload.
-    # Complement encodes a negative direction even for contact zero (~0 == -1).
-    sensor_contact_matchid_out[worldid, contactsensorid, contactmatchid] = ~contactid if dir < 0.0 else contactid
-
-    if reduce == 1:  # mindist
-      sensor_contact_criteria_out[worldid, contactsensorid, contactmatchid] = contact_dist_in[contactid]
-    elif reduce == 2:  # maxforce
-      contact_force = support.contact_force_fn(
-        opt_cone,
-        contact_frame_in,
-        contact_friction_in,
-        contact_dim_in,
-        contact_efc_address_in,
-        contact_adhesion_in,
-        efc_force_in,
-        nacon_in,
-        worldid,
-        contactid,
-        False,
-      )
-      force_magnitude = (
-        contact_force[0] * contact_force[0] + contact_force[1] * contact_force[1] + contact_force[2] * contact_force[2]
-      )
-      sensor_contact_criteria_out[worldid, contactsensorid, contactmatchid] = -force_magnitude
+    key = _contact_key(contactid, dir < 0.0)
+    width = sensor_contact_matchid_out.shape[2]
+    if wp.static(ordered):
+      # Each slot keeps the smallest ID that reaches it and passes the larger
+      # one to the next slot. This retains the first width contacts in input
+      # order even if the counter overflows or the threads run out of order.
+      for slot in range(width):
+        old = wp.atomic_min(sensor_contact_matchid_out, worldid, contactsensorid, slot, key)  # kernel_analyzer: ignore[atomic]
+        if old == 0x7FFFFFFF:
+          break
+        key = wp.max(old, key)
+    elif contactmatchid < width:
+      sensor_contact_matchid_out[worldid, contactsensorid, contactmatchid] = key
 
   return _contact_match
+
+
+# Each lane owns its slots. A regular tile assignment synchronizes the block
+# inside the strided loop and can deadlock when maxmatch is not a multiple of block_dim.
+@wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
+def _put_criterion(t: Any, i: int, v: float): ...
 
 
 @cache_kernel
@@ -3162,30 +3150,57 @@ def _contact_sort(maxmatch: int):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def contact_sort(
     # Model:
+    opt_cone: int,
     sensor_intprm: wp.array2d[int],
+    # Data in:
+    contact_dist_in: wp.array[float],
+    contact_frame_in: wp.array[wp.mat33],
+    contact_friction_in: wp.array[vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    contact_adhesion_in: wp.array[float],
+    efc_force_in: wp.array2d[float],
+    nacon_in: wp.array[int],
     # In:
     sensor_contact_adr_in: wp.array[int],
     sensor_contact_nmatch_in: wp.array2d[int],
     sensor_contact_matchid_in: wp.array3d[int],
-    sensor_contact_criteria_in: wp.array3d[float],
     # Out:
     sensor_contact_matchid_out: wp.array3d[int],
   ):
-    worldid, contactsensorid = wp.tid()
+    worldid, contactsensorid, lane = wp.tid()
     sensorid = sensor_contact_adr_in[contactsensorid]
-
     reduce = sensor_intprm[sensorid, 1]
-    if reduce == 0 or reduce == 3:  # none or netforce
-      return
-
     nmatch = sensor_contact_nmatch_in[worldid, contactsensorid]
-
-    # skip sort
-    if nmatch <= 1:
+    if reduce == 0 or reduce == 3 or nmatch <= 1:
       return
 
-    criteria_tile = wp.tile_load(sensor_contact_criteria_in[worldid, contactsensorid], shape=maxmatch)
-    matchid_tile = wp.tile_load(sensor_contact_matchid_in[worldid, contactsensorid], shape=maxmatch)
+    # Evaluate only retained matches, directly in this block's sort storage.
+    criteria_tile = wp.tile_zeros(shape=(wp.static(maxmatch),), dtype=float, storage="shared")
+    matchid_tile = wp.tile_load(sensor_contact_matchid_in[worldid, contactsensorid], shape=maxmatch, storage="shared")
+    for slot in range(lane, wp.static(maxmatch), wp.block_dim()):
+      criterion = float(wp.inf)
+      if slot < nmatch:
+        cid = _contact_id(sensor_contact_matchid_in[worldid, contactsensorid, slot])
+        if reduce == 1:
+          criterion = contact_dist_in[cid]
+        elif reduce == 2:
+          force = support.contact_force_fn(
+            opt_cone,
+            contact_frame_in,
+            contact_friction_in,
+            contact_dim_in,
+            contact_efc_address_in,
+            contact_adhesion_in,
+            efc_force_in,
+            nacon_in,
+            worldid,
+            cid,
+            False,
+          )
+          criterion = -(force[0] * force[0] + force[1] * force[1] + force[2] * force[2])
+      _put_criterion(criteria_tile, slot, criterion)
+    tile_sync()
     wp.tile_sort(criteria_tile, matchid_tile)
     wp.tile_store(sensor_contact_matchid_out[worldid, contactsensorid], matchid_tile)
 
@@ -3276,8 +3291,8 @@ def _sensor_contact(
 
     for i in range(nmatch):
       matchid = sensor_contact_matchid_in[worldid, contactsensorid, i]
-      cid = ~matchid if matchid < 0 else matchid
-      dir = -1.0 if matchid < 0 else 1.0
+      cid = _contact_id(matchid)
+      dir = -1.0 if matchid & 1 else 1.0
 
       contact_forcetorque = support.contact_force_fn(
         opt_cone,
@@ -3364,8 +3379,8 @@ def _sensor_contact(
     for i in range(nslots):
       # Decode only valid matches; unused padded slots are bounded by nslots.
       matchid = sensor_contact_matchid_in[worldid, contactsensorid, i]
-      cid = ~matchid if matchid < 0 else matchid
-      dir = -1.0 if matchid < 0 else 1.0
+      cid = _contact_id(matchid)
+      dir = -1.0 if matchid & 1 else 1.0
 
       adr_slot = adr + i * size
 
@@ -3474,18 +3489,16 @@ def _eval_sensor_contact(
   nstored = maxmatch if m.sensor_contact_sorted or m.sensor_contact_netforce else min(maxmatch, m.sensor_contact_maxslot)
   sensor_contact_nmatch = wp.empty((d.nworld, ncontact), dtype=int)
   sensor_contact_matchid = wp.empty((d.nworld, ncontact, nstored), dtype=int)
-  sensor_contact_criteria = wp.empty((d.nworld, ncontact, maxmatch if m.sensor_contact_sorted else 0), dtype=float)
+  ordered = bool(m.opt.deterministic & DeterminismType.ATOMICS)
 
   def _run_contact():
     sensor_contact_nmatch.zero_()
-    if m.sensor_contact_sorted:
-      sensor_contact_matchid.fill_(-1)
-      sensor_contact_criteria.fill_(1.0e32)
+    if ordered or m.sensor_contact_sorted:
+      sensor_contact_matchid.fill_(0x7FFFFFFF)
     wp.launch(
-      _contact_match_builder(int(m.opt.warn_overflow), bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+      _contact_match_builder(int(m.opt.warn_overflow), ordered),
       dim=(2 * sensor_contact_bybody.shape[1] or ncontact, d.naconmax),
       inputs=[
-        m.opt.cone,
         maxmatch,
         m.body_parentid,
         m.geom_bodyid,
@@ -3495,38 +3508,38 @@ def _eval_sensor_contact(
         m.sensor_objid,
         m.sensor_reftype,
         m.sensor_refid,
-        m.sensor_intprm,
         d.site_xpos,
         d.site_xquat,
-        d.contact.dist,
         d.contact.pos,
-        d.contact.frame,
-        d.contact.friction,
-        d.contact.dim,
         d.contact.geom,
-        d.contact.efc_address,
         d.contact.worldid,
         d.contact.type,
-        d.contact.adhesion,
-        d.efc.force,
         d.nacon,
         contact_body,
         sensor_contact_adr,
         sensor_contact_bybody,
         sensor_compute,
       ],
-      outputs=[d.overflow, sensor_contact_nmatch, sensor_contact_matchid, sensor_contact_criteria],
+      outputs=[d.overflow, sensor_contact_nmatch, sensor_contact_matchid],
     )
     if m.sensor_contact_sorted:
       wp.launch_tiled(
         _contact_sort(maxmatch),
         dim=(d.nworld, ncontact),
         inputs=[
+          m.opt.cone,
           m.sensor_intprm,
+          d.contact.dist,
+          d.contact.frame,
+          d.contact.friction,
+          d.contact.dim,
+          d.contact.efc_address,
+          d.contact.adhesion,
+          d.efc.force,
+          d.nacon,
           sensor_contact_adr,
           sensor_contact_nmatch,
           sensor_contact_matchid,
-          sensor_contact_criteria,
         ],
         outputs=[sensor_contact_matchid],
         block_dim=m.block_dim.contact_sort,
