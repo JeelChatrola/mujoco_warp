@@ -35,9 +35,10 @@ BASE = "666d4a34c67f603151f2251c5525e5a21c4f65e7"
 ORDER = ("base1", "patch1", "patch2", "base2")
 
 
-def _source(dest):
-  archive = dest / "base.tar"
-  subprocess.run(["git", "archive", f"--output={archive}", BASE, "mujoco_warp"], check=True)
+def _source(dest, commit):
+  dest.mkdir()
+  archive = dest / "source.tar"
+  subprocess.run(["git", "archive", f"--output={archive}", commit, "mujoco_warp"], check=True)
   with tarfile.open(archive) as tree:
     tree.extractall(dest, filter="data")
   return dest
@@ -132,6 +133,7 @@ def main():
   parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
   parser.add_argument("--samples", type=int, default=5, help="samples per pass, two passes per revision")
   parser.add_argument("--steps", type=int, help="override the number of simulation steps in every sample")
+  parser.add_argument("--candidate", help="time a package from another Git revision, leaving the checkout unchanged")
   parser.add_argument("--official", action="store_true", help="also measure simulation with mjwarp-testspeed")
   parser.add_argument("--verify", action="store_true", help="also compare rays, deterministic rollouts and convex hulls")
   parser.add_argument("--verify-only", action="store_true", help="run the extra checks without timing")
@@ -143,10 +145,13 @@ def main():
   cases = {name: get_case(name, args.steps) for name in args.cases}
   out = args.output.resolve()
   out.mkdir(parents=True, exist_ok=True)
-  revision = subprocess.check_output(["git", "rev-parse", "HEAD:mujoco_warp"], text=True).strip()
-  dirty = bool(subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "mujoco_warp"]).returncode)
+  ref = args.candidate or "HEAD"
+  commit = subprocess.check_output(["git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], text=True).strip()
+  revision = subprocess.check_output(["git", "rev-parse", f"{commit}:mujoco_warp"], text=True).strip()
+  dirty = not args.candidate and bool(subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "mujoco_warp"]).returncode)
   with tempfile.TemporaryDirectory() as tmp:
-    roots = {"base": _source(Path(tmp)), "patch": Path.cwd()}
+    patch = _source(Path(tmp) / "patch", commit) if args.candidate else Path.cwd()
+    roots = {"base": _source(Path(tmp) / "base", BASE), "patch": patch}
     if args.verify or args.verify_only:
       for label, source in roots.items():
         cmd = [sys.executable, "research/checks.py", str(source), str(out)]
@@ -166,6 +171,8 @@ def main():
     device = json.loads((out / "base1/device.json").read_text())
     results = {name: _summarize(out, name, case) for name, case in cases.items()}
     report = dict(base_commit=BASE, patch_package_tree=revision, dirty=dirty, environment=device, cases=results)
+    if args.candidate:
+      report["candidate_commit"] = commit
     if args.official:
       report["testspeed"] = {label: _official(src, out, cases) for label, src in roots.items()}
     (out / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
