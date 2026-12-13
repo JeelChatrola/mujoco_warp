@@ -1075,6 +1075,17 @@ def _epa_witness(
 
 
 @wp.func
+def _triangle_dist2(a: wp.vec3, b: wp.vec3, c: wp.vec3) -> float:
+  # Minimize distance over the triangle, including its edges.
+  n = wp.cross(b - a, c - a)
+  if wp.dot(n, n) < MINVAL:
+    return FLOAT_MAX
+  weights = _S2D(a, b, c)
+  p = weights[0] * a + weights[1] * b + weights[2] * c
+  return wp.dot(p, p)
+
+
+@wp.func
 def _polytope2(
   # In:
   pt: Polytope,
@@ -1127,30 +1138,30 @@ def _polytope2(
   _epa_support(pt, 3, geom1, geom2, geomtype1, geomtype2, d2 / wp.norm_l2(d2))
   _epa_support(pt, 4, geom1, geom2, geomtype1, geomtype2, d3 / wp.norm_l2(d3))
 
-  # build hexahedron
+  # A face through the origin needs a new triangle. Keep the pair of equatorial
+  # vertices and choose the pole whose triangle is closest to the origin.
+  a = int(-1)
+  b = int(-1)
   if _attach_face(pt, 0, 0, 2, 3) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 2, 3)
+    a, b = 2, 3
+  elif _attach_face(pt, 1, 0, 4, 2) < MIN_DIST2:
+    a, b = 4, 2
+  elif _attach_face(pt, 2, 0, 3, 4) < MIN_DIST2:
+    a, b = 3, 4
+  elif _attach_face(pt, 3, 1, 3, 2) < MIN_DIST2:
+    a, b = 2, 3
+  elif _attach_face(pt, 4, 1, 2, 4) < MIN_DIST2:
+    a, b = 4, 2
+  elif _attach_face(pt, 5, 1, 4, 3) < MIN_DIST2:
+    a, b = 3, 4
 
-  if _attach_face(pt, 1, 0, 4, 2) < MIN_DIST2:
+  if a >= 0:
+    va = pt.vert[2 * a] - pt.vert[2 * a + 1]
+    vb = pt.vert[2 * b] - pt.vert[2 * b + 1]
     pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 4, 2)
-
-  if _attach_face(pt, 2, 0, 3, 4) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 3, 4)
-
-  if _attach_face(pt, 3, 1, 3, 2) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 1, 3, 2)
-
-  if _attach_face(pt, 4, 1, 2, 4) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 1, 2, 4)
-
-  if _attach_face(pt, 5, 1, 4, 3) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 1, 4, 3)
+    if _triangle_dist2(simplex[1], vb, va) < _triangle_dist2(simplex[0], va, vb):
+      return pt, _replace_simplex3(pt, 1, b, a)
+    return pt, _replace_simplex3(pt, 0, a, b)
 
   # check hexahedron is convex
   v2 = pt.vert[4] - pt.vert[5]
@@ -1165,6 +1176,14 @@ def _polytope2(
   pt.nface = 6
   pt.status = 0
   return pt, GJKResult()
+
+
+@wp.func
+def _origin_on_edge(a: wp.vec3, b: wp.vec3) -> bool:
+  # The squared distance from the origin to the line is |a x b|^2 / |a - b|^2.
+  cross = wp.cross(a, b)
+  diff = a - b
+  return wp.dot(a, b) < 0.0 and wp.dot(cross, cross) < (MIN_EPATOL * MIN_EPATOL) * wp.dot(diff, diff)
 
 
 @wp.func
@@ -1233,23 +1252,26 @@ def _polytope3(
     pt.status = 5
     return pt
 
+  # With the origin inside the GJK simplex, keep faces separated from it by more than
+  # EPA's tolerance. Preserve the larger guard for a simplex with a residual gap.
+  face_tol2 = wp.where(dist == 0.0, MIN_EPATOL * MIN_EPATOL, MIN_DIST3)
   # create hexahedron for EPA
-  if _attach_face(pt, 0, 4, 0, 1) < MIN_DIST3:
+  if _attach_face(pt, 0, 4, 0, 1) < face_tol2:
     pt.status = 6
     return pt
-  if _attach_face(pt, 1, 4, 2, 0) < MIN_DIST3:
+  if _attach_face(pt, 1, 4, 2, 0) < face_tol2:
     pt.status = 7
     return pt
-  if _attach_face(pt, 2, 4, 1, 2) < MIN_DIST3:
+  if _attach_face(pt, 2, 4, 1, 2) < face_tol2:
     pt.status = 8
     return pt
-  if _attach_face(pt, 3, 3, 1, 0) < MIN_DIST3:
+  if _attach_face(pt, 3, 3, 1, 0) < face_tol2:
     pt.status = 9
     return pt
-  if _attach_face(pt, 4, 3, 0, 2) < MIN_DIST3:
+  if _attach_face(pt, 4, 3, 0, 2) < face_tol2:
     pt.status = 10
     return pt
-  if _attach_face(pt, 5, 3, 2, 1) < MIN_DIST3:
+  if _attach_face(pt, 5, 3, 2, 1) < face_tol2:
     pt.status = 11
     return pt
 
@@ -2896,28 +2918,9 @@ def epa_phase(
   pt.face_norm2 = face_norm2
   pt.horizon = horizon
 
-  if result.dim == 2:
-    pt, new_result = _polytope2(
-      pt,
-      result.simplex,
-      result.simplex1,
-      result.simplex2,
-      result.simplex_index1,
-      result.simplex_index2,
-      geom1,
-      geom2,
-      geomtype1,
-      geomtype2,
-    )
-    if pt.status == -1:
-      result.simplex = new_result.simplex
-      result.simplex1 = new_result.simplex1
-      result.simplex2 = new_result.simplex2
-      result.simplex_index1 = new_result.simplex_index1
-      result.simplex_index2 = new_result.simplex_index2
-      result.dim = 3
-  elif result.dim == 4:
-    pt, new_result = _polytope4(
+  seed = result
+  if result.dim == 4:
+    pt, reduced = _polytope4(
       pt,
       result.simplex,
       result.simplex1,
@@ -2926,28 +2929,57 @@ def epa_phase(
       result.simplex_index2,
     )
     if pt.status == -1:
-      result.simplex = new_result.simplex
-      result.simplex1 = new_result.simplex1
-      result.simplex2 = new_result.simplex2
-      result.simplex_index1 = new_result.simplex_index1
-      result.simplex_index2 = new_result.simplex_index2
-      result.dim = 3
+      seed = reduced
+      seed.dim = 3
 
-  # polytope2 and polytope4 may need to fallback here
-  if result.dim == 3:
+  # A polytope built from an edge may need a different triangle. Allow this once, as in
+  # MuJoCo's polytope3, so an edge and its triangle cannot keep falling back to each other.
+  allow_edge = bool(True)
+  while seed.dim == 2 or seed.dim == 3:
+    if seed.dim == 2:
+      allow_edge = False
+      pt, reduced = _polytope2(
+        pt,
+        seed.simplex,
+        seed.simplex1,
+        seed.simplex2,
+        seed.simplex_index1,
+        seed.simplex_index2,
+        geom1,
+        geom2,
+        geomtype1,
+        geomtype2,
+      )
+      if pt.status != -1:
+        break
+      seed = reduced
+
     pt = _polytope3(
       pt,
       result.dist,
-      result.simplex,
-      result.simplex1,
-      result.simplex2,
-      result.simplex_index1,
-      result.simplex_index2,
+      seed.simplex,
+      seed.simplex1,
+      seed.simplex2,
+      seed.simplex_index1,
+      seed.simplex_index2,
       geom1,
       geom2,
       geomtype1,
       geomtype2,
     )
+    # A face through the origin need not mean touching. The origin can lie on an edge
+    # of the GJK triangle even when the two objects overlap.
+    if not allow_edge or pt.status < 6:
+      break
+    edge = int(-1)
+    for i in range(3):
+      if _origin_on_edge(seed.simplex[i], seed.simplex[(i + 1) % 3]):
+        edge = i
+        break
+    if edge < 0:
+      break
+    seed = _replace_simplex3(pt, edge, (edge + 1) % 3, (edge + 2) % 3)
+    seed.dim = 2
 
   # origin on boundary (objects are not considered penetrating)
   if pt.status:
