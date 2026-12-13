@@ -15,6 +15,7 @@
 
 import copy
 import dataclasses
+import operator
 import warnings
 from typing import Any, Optional, Sequence
 
@@ -4112,15 +4113,28 @@ def put_data(
   return d
 
 
-def _island_dense_rows(efc_J: np.ndarray, d: types.Data, groups, worldid: int):
+def _get_world(array: wp.array, worldid: int) -> np.ndarray:
+  """Copies one world, preserving array.numpy()'s default stream synchronization."""
+  if array.device.is_cpu or not array.size:
+    return array.numpy()[worldid]
+  if not array.is_contiguous:
+    return array[worldid : worldid + 1].numpy()[0]
+  host = wp.empty((1, *array.shape[1:]), dtype=array.dtype, device="cpu")
+  with wp.ScopedStream(array.device.null_stream):
+    wp.copy(host, array, src_offset=worldid * host.size, count=host.size)
+  return np.asarray(host)[0]
+
+
+def _island_dense_rows(efc_J: np.ndarray, J: np.ndarray, d: types.Data, worldid: int):
   """Fill the rows of island groups with dense rows (see island.dense_width).
 
   A group's dense rows are a block of efc.J, a row of its n DOFs in group order each.
   """
-  group_dense, J = groups.group_dense.numpy()[worldid], d.efc.J.numpy()[worldid, 0]
-  group_idofadr = groups.group_idofadr.numpy()[worldid]
-  idof2dof = d.map_idof2dof.numpy()[worldid]
-  for g in range(groups.ngroup.numpy()[worldid]):
+  groups = d.island_groups
+  group_dense = _get_world(groups.group_dense, worldid)
+  group_idofadr = _get_world(groups.group_idofadr, worldid)
+  idof2dof = _get_world(d.map_idof2dof, worldid)
+  for g in range(_get_world(groups.ngroup, worldid)):
     n, base, nrow, rowadr = group_dense[g]
     if n == 0:
       continue
@@ -4141,35 +4155,50 @@ def get_data_into(
     result: The data object containing the current state and output arrays (host).
     mjm: The model containing kinematic and dynamic information (host).
     d: The data object containing the current state and output arrays (device).
-    world_id: The id of the world to get the data from.
+    world_id: The id of the world to get the data from. Negative indices count from the end.
   """
+  world_id = operator.index(world_id)
+  if not -d.nworld <= world_id < d.nworld:
+    raise IndexError(f"world_id {world_id} is out of bounds for {d.nworld} worlds")
+  if world_id < 0:
+    world_id += d.nworld
+
+  def world(array):
+    return _get_world(array, world_id)
+
   # nacon and nefc can overflow.  in that case, only pull up to the max contacts and constraints
   nacon = min(d.nacon.numpy()[0], d.naconmax)
-  nefc_raw = min(d.nefc.numpy()[world_id], d.njmax)
+  nefc_raw = min(world(d.nefc), d.njmax)
 
-  contact_worldid = d.contact.worldid.numpy()
-  contact_type = d.contact.type.numpy()
-  ncon_filter = np.zeros_like(contact_worldid, dtype=bool)
+  # Contacts share a flat buffer across worlds and need not be contiguous.
   exported_type = types.ContactType.CONSTRAINT | types.ContactType.PASSIVE
-  is_exported = (contact_type[:nacon] & exported_type) != 0
-  ncon_filter[:nacon] = (contact_worldid[:nacon] == world_id) & is_exported
-  ncon = ncon_filter.sum()
+  if nacon:
+    contact_worldid = d.contact.worldid[:nacon].numpy()
+    contact_type = d.contact.type[:nacon].numpy()
+    indices = np.flatnonzero((contact_worldid == world_id) & ((contact_type & exported_type) != 0))
+    ncon = len(indices)
+  else:
+    ncon = 0
 
-  ne = d.ne.numpy()[world_id]
-  nf = d.nf.numpy()[world_id]
-  nl = d.nl.numpy()[world_id]
+  ne = world(d.ne)
+  nf = world(d.nf)
+  nl = world(d.nl)
 
   # efc indexing
   # mujoco expects contiguous efc ordering for contacts
   # this ordering is not guaranteed with mujoco warp, we enforce order here
   # non-contact rows by type (island solve orders rows by island, not by type)
-  efc_type = d.efc.type.numpy()[world_id, :nefc_raw]
+  efc_type = world(d.efc.type)[:nefc_raw]
   # (rows of rejected contacts have no type)
   efc_idx_efl = np.flatnonzero((efc_type >= 0) & (efc_type < int(types.ConstraintType.CONTACT_FRICTIONLESS)))
   efc_idx_efl = efc_idx_efl[np.argsort(efc_type[efc_idx_efl], kind="stable")]
   if ncon > 0:
-    contact_dim = d.contact.dim.numpy()[ncon_filter]
-    contact_efc_address = d.contact.efc_address.numpy()[ncon_filter]
+    if indices[-1] - indices[0] + 1 == ncon:
+      select = slice(int(indices[0]), int(indices[-1]) + 1)
+    else:
+      select = wp.array(indices, dtype=int, device=d.contact.worldid.device)
+    contact_dim = d.contact.dim[select].numpy()
+    contact_efc_address = d.contact.efc_address[select].numpy()
 
     efc_idx_c = []
     contact_efc_address_ordered = []
@@ -4203,8 +4232,8 @@ def get_data_into(
     mujoco._functions._realloc_con_efc(result, ncon=ncon, nefc=nefc, nJ=nefc * mjm.nv)
 
   # Check island compatibility between MjModel and Data
-  nisland = int(d.nisland.numpy()[world_id])
-  nidof = int(d.nidof.numpy()[world_id]) if nisland > 0 else 0
+  nisland = int(world(d.nisland))
+  nidof = int(world(d.nidof))
   if nisland > 0:
     needs_realloc = (
       result.island_idofadr.shape[0] < nisland or result.ifrc_smooth.shape[0] < nidof or result.map_efc2iefc.shape[0] < nefc
@@ -4212,131 +4241,132 @@ def get_data_into(
     if needs_realloc:
       mujoco._functions._realloc_island(result, nisland=nisland, nidof=nidof)
 
-  result.solver_niter[0] = d.solver_niter.numpy()[world_id]
+  result.solver_niter[0] = world(d.solver_niter)
   result.ncon = ncon
   result.ne = ne
   result.nf = nf
   result.nl = nl
-  result.time = d.time.numpy()[world_id]
-  result.energy[:] = d.energy.numpy()[world_id]
-  result.qpos[:] = d.qpos.numpy()[world_id]
-  result.qvel[:] = d.qvel.numpy()[world_id]
-  result.act[:] = d.act.numpy()[world_id]
-  result.qacc_warmstart[:] = d.qacc_warmstart.numpy()[world_id]
-  result.ctrl[:] = d.ctrl.numpy()[world_id]
-  result.qfrc_applied[:] = d.qfrc_applied.numpy()[world_id]
-  result.xfrc_applied[:] = d.xfrc_applied.numpy()[world_id]
-  result.eq_active[:] = d.eq_active.numpy()[world_id]
-  result.mocap_pos[:] = d.mocap_pos.numpy()[world_id]
-  result.mocap_quat[:] = d.mocap_quat.numpy()[world_id]
-  result.qacc[:] = d.qacc.numpy()[world_id]
-  result.act_dot[:] = d.act_dot.numpy()[world_id]
-  result.xpos[:] = d.xpos.numpy()[world_id]
-  xquat = d.xquat.numpy()[world_id]
+  result.time = world(d.time)
+  result.energy[:] = world(d.energy)
+  result.qpos[:] = world(d.qpos)
+  result.qvel[:] = world(d.qvel)
+  result.act[:] = world(d.act)
+  result.qacc_warmstart[:] = world(d.qacc_warmstart)
+  result.ctrl[:] = world(d.ctrl)
+  result.qfrc_applied[:] = world(d.qfrc_applied)
+  result.xfrc_applied[:] = world(d.xfrc_applied)
+  result.eq_active[:] = world(d.eq_active)
+  result.mocap_pos[:] = world(d.mocap_pos)
+  result.mocap_quat[:] = world(d.mocap_quat)
+  result.qacc[:] = world(d.qacc)
+  result.act_dot[:] = world(d.act_dot)
+  result.xpos[:] = world(d.xpos)
+  xquat = world(d.xquat)
   result.xquat[:] = xquat
   result.xmat[:] = _quat_to_mat(xquat).reshape((-1, 9))
-  result.xipos[:] = d.xipos.numpy()[world_id]
-  xiquat = d.xiquat.numpy()[world_id]
+  result.xipos[:] = world(d.xipos)
+  xiquat = world(d.xiquat)
   result.xiquat[:] = xiquat
   result.ximat[:] = _quat_to_mat(xiquat).reshape((-1, 9))
-  result.xanchor[:] = d.xanchor.numpy()[world_id]
-  result.xaxis[:] = d.xaxis.numpy()[world_id]
-  result.geom_xpos[:] = d.geom_xpos.numpy()[world_id]
-  geom_xquat = d.geom_xquat.numpy()[world_id]
+  result.xanchor[:] = world(d.xanchor)
+  result.xaxis[:] = world(d.xaxis)
+  result.geom_xpos[:] = world(d.geom_xpos)
+  geom_xquat = world(d.geom_xquat)
   result.geom_xquat[:] = geom_xquat
   result.geom_xmat[:] = _quat_to_mat(geom_xquat).reshape((-1, 9))
-  result.site_xpos[:] = d.site_xpos.numpy()[world_id]
-  site_xquat = d.site_xquat.numpy()[world_id]
+  result.site_xpos[:] = world(d.site_xpos)
+  site_xquat = world(d.site_xquat)
   result.site_xquat[:] = site_xquat
   result.site_xmat[:] = _quat_to_mat(site_xquat).reshape((-1, 9))
-  result.cam_xpos[:] = d.cam_xpos.numpy()[world_id]
-  result.cam_xmat[:] = d.cam_xmat.numpy()[world_id].reshape((-1, 9))
-  result.light_xpos[:] = d.light_xpos.numpy()[world_id]
-  result.light_xdir[:] = d.light_xdir.numpy()[world_id]
-  result.subtree_com[:] = d.subtree_com.numpy()[world_id]
-  result.cdof[:] = d.cdof.numpy()[world_id]
-  result.cinert[:] = d.cinert.numpy()[world_id]
-  result.flexvert_xpos[:] = d.flexvert_xpos.numpy()[world_id]
-  result.flexvert_lambda[:] = d.flexvert_lambda.numpy()[world_id]
-  result.flexvert_conage[:] = d.flexvert_conage.numpy()[world_id]
+  result.cam_xpos[:] = world(d.cam_xpos)
+  result.cam_xmat[:] = world(d.cam_xmat).reshape((-1, 9))
+  result.light_xpos[:] = world(d.light_xpos)
+  result.light_xdir[:] = world(d.light_xdir)
+  result.subtree_com[:] = world(d.subtree_com)
+  result.cdof[:] = world(d.cdof)
+  result.cinert[:] = world(d.cinert)
+  result.flexvert_xpos[:] = world(d.flexvert_xpos)
+  result.flexvert_lambda[:] = world(d.flexvert_lambda)
+  result.flexvert_conage[:] = world(d.flexvert_conage)
   if mjm.nflexedge > 0:
-    result.flexedge_J[:] = d.flexedge_J.numpy()[world_id].reshape(-1)
-  result.flexedge_length[:] = d.flexedge_length.numpy()[world_id]
-  result.flexedge_velocity[:] = d.flexedge_velocity.numpy()[world_id]
+    result.flexedge_J[:] = world(d.flexedge_J).reshape(-1)
+  result.flexedge_length[:] = world(d.flexedge_length)
+  result.flexedge_velocity[:] = world(d.flexedge_velocity)
   if mjm.nflex > 0:
-    result.flex_hessian_valid[:] = d.flex_hessian_valid.numpy()[world_id]
-    result.flexvert_hessian[:] = d.flexvert_hessian.numpy()[world_id]
-    result.flexedge_hessian[:] = d.flexedge_hessian.numpy()[world_id].reshape((-1, 9))
-  result.actuator_length[:] = d.actuator_length.numpy()[world_id]
-  result.moment_rownnz[:] = d.moment_rownnz.numpy()[world_id]
-  result.moment_rowadr[:] = d.moment_rowadr.numpy()[world_id]
+    result.flex_hessian_valid[:] = world(d.flex_hessian_valid)
+    result.flexvert_hessian[:] = world(d.flexvert_hessian)
+    result.flexedge_hessian[:] = world(d.flexedge_hessian).reshape((-1, 9))
+  result.actuator_length[:] = world(d.actuator_length)
+  result.moment_rownnz[:] = world(d.moment_rownnz)
+  result.moment_rowadr[:] = world(d.moment_rowadr)
   if mjm.nJmom:
-    result.moment_colind[:] = d.moment_colind.numpy()[world_id]
-    result.actuator_moment[:] = d.actuator_moment.numpy()[world_id]
-  result.crb[:] = d.crb.numpy()[world_id]
-  result.qLDiagInv[:] = d.qLDiagInv.numpy()[world_id]
-  result.ten_velocity[:] = d.ten_velocity.numpy()[world_id]
-  result.actuator_velocity[:] = d.actuator_velocity.numpy()[world_id]
-  result.cvel[:] = d.cvel.numpy()[world_id]
-  result.cdof_dot[:] = d.cdof_dot.numpy()[world_id]
-  result.qfrc_bias[:] = d.qfrc_bias.numpy()[world_id]
-  result.qfrc_spring[:] = d.qfrc_spring.numpy()[world_id]
-  result.qfrc_damper[:] = d.qfrc_damper.numpy()[world_id]
-  result.qfrc_gravcomp[:] = d.qfrc_gravcomp.numpy()[world_id]
-  result.qfrc_fluid[:] = d.qfrc_fluid.numpy()[world_id]
-  result.qfrc_adhesion[:] = d.qfrc_adhesion.numpy()[world_id]
-  result.qfrc_passive[:] = d.qfrc_passive.numpy()[world_id]
-  result.subtree_linvel[:] = d.subtree_linvel.numpy()[world_id]
-  result.subtree_angmom[:] = d.subtree_angmom.numpy()[world_id]
-  result.actuator_force[:] = d.actuator_force.numpy()[world_id]
-  result.qfrc_actuator[:] = d.qfrc_actuator.numpy()[world_id]
-  result.qfrc_smooth[:] = d.qfrc_smooth.numpy()[world_id]
-  result.qacc_smooth[:] = d.qacc_smooth.numpy()[world_id]
-  result.qfrc_constraint[:] = d.qfrc_constraint.numpy()[world_id]
-  result.qfrc_inverse[:] = d.qfrc_inverse.numpy()[world_id]
+    result.moment_colind[:] = world(d.moment_colind)
+    result.actuator_moment[:] = world(d.actuator_moment)
+  result.crb[:] = world(d.crb)
+  result.qLDiagInv[:] = world(d.qLDiagInv)
+  result.ten_velocity[:] = world(d.ten_velocity)
+  result.actuator_velocity[:] = world(d.actuator_velocity)
+  result.cvel[:] = world(d.cvel)
+  result.cdof_dot[:] = world(d.cdof_dot)
+  result.qfrc_bias[:] = world(d.qfrc_bias)
+  result.qfrc_spring[:] = world(d.qfrc_spring)
+  result.qfrc_damper[:] = world(d.qfrc_damper)
+  result.qfrc_gravcomp[:] = world(d.qfrc_gravcomp)
+  result.qfrc_fluid[:] = world(d.qfrc_fluid)
+  result.qfrc_adhesion[:] = world(d.qfrc_adhesion)
+  result.qfrc_passive[:] = world(d.qfrc_passive)
+  result.subtree_linvel[:] = world(d.subtree_linvel)
+  result.subtree_angmom[:] = world(d.subtree_angmom)
+  result.actuator_force[:] = world(d.actuator_force)
+  result.qfrc_actuator[:] = world(d.qfrc_actuator)
+  result.qfrc_smooth[:] = world(d.qfrc_smooth)
+  result.qacc_smooth[:] = world(d.qacc_smooth)
+  result.qfrc_constraint[:] = world(d.qfrc_constraint)
+  result.qfrc_inverse[:] = world(d.qfrc_inverse)
 
   if mjm.nhistory > 0:
-    result.history[:] = d.history.numpy()[world_id]
+    result.history[:] = world(d.history)
 
   if mjm.nplastic > 0:
-    result.plastic[:] = d.plastic.numpy()[world_id]
+    result.plastic[:] = world(d.plastic)
 
   if mjm.nuserdata > 0:
-    result.userdata[:] = d.userdata.numpy()[world_id]
+    result.userdata[:] = world(d.userdata)
 
-  # contact
-  result.contact.dist[:ncon] = d.contact.dist.numpy()[ncon_filter]
-  result.contact.pos[:ncon] = d.contact.pos.numpy()[ncon_filter]
-  result.contact.frame[:ncon] = d.contact.frame.numpy()[ncon_filter].reshape((-1, 9))
-  result.contact.includemargin[:ncon] = d.contact.includemargin.numpy()[ncon_filter]
-  result.contact.friction[:ncon] = d.contact.friction.numpy()[ncon_filter]
-  result.contact.solref[:ncon] = d.contact.solref.numpy()[ncon_filter]
-  result.contact.solreffriction[:ncon] = d.contact.solreffriction.numpy()[ncon_filter]
-  result.contact.solimp[:ncon] = d.contact.solimp.numpy()[ncon_filter]
-  result.contact.adhesion[:ncon] = d.contact.adhesion.numpy()[ncon_filter]
-  result.contact.surfacevel[:ncon] = d.contact.surfacevel.numpy()[ncon_filter]
-  result.contact.dim[:ncon] = d.contact.dim.numpy()[ncon_filter]
-  result.contact.geom[:ncon] = d.contact.geom.numpy()[ncon_filter]
-  is_passive = (contact_type[ncon_filter] & types.ContactType.PASSIVE) != 0
-  is_speculative = (contact_type[ncon_filter] & types.ContactType.SPECULATIVE) != 0
-  is_gap = (
-    ~is_passive
-    & ~is_speculative
-    & (result.contact.dist[:ncon] >= result.contact.includemargin[:ncon])
-    & (result.contact.adhesion[:ncon] == 0.0)
-  )
-  result.contact.exclude[:ncon] = np.where(
-    is_passive,
-    CONTACT_EXCLUDE_PASSIVE,
-    np.where(is_gap, CONTACT_EXCLUDE_GAP, CONTACT_EXCLUDE_INCLUDE),
-  )
-  if mjm.nflex > 0:
-    result.contact.flex[:ncon] = d.contact.flex.numpy()[ncon_filter]
-    result.contact.elem[:ncon] = d.contact.elem.numpy()[ncon_filter]
-    result.contact.vert[:ncon] = d.contact.vert.numpy()[ncon_filter]
-  result.contact.efc_address[:ncon] = contact_efc_address_ordered[:ncon]
+  if ncon:
+    # contact
+    result.contact.dist[:ncon] = d.contact.dist[select].numpy()
+    result.contact.pos[:ncon] = d.contact.pos[select].numpy()
+    result.contact.frame[:ncon] = d.contact.frame[select].numpy().reshape((-1, 9))
+    result.contact.includemargin[:ncon] = d.contact.includemargin[select].numpy()
+    result.contact.friction[:ncon] = d.contact.friction[select].numpy()
+    result.contact.solref[:ncon] = d.contact.solref[select].numpy()
+    result.contact.solreffriction[:ncon] = d.contact.solreffriction[select].numpy()
+    result.contact.solimp[:ncon] = d.contact.solimp[select].numpy()
+    result.contact.adhesion[:ncon] = d.contact.adhesion[select].numpy()
+    result.contact.surfacevel[:ncon] = d.contact.surfacevel[select].numpy()
+    result.contact.dim[:ncon] = contact_dim
+    result.contact.geom[:ncon] = d.contact.geom[select].numpy()
+    is_passive = (contact_type[indices] & types.ContactType.PASSIVE) != 0
+    is_speculative = (contact_type[indices] & types.ContactType.SPECULATIVE) != 0
+    is_gap = (
+      ~is_passive
+      & ~is_speculative
+      & (result.contact.dist[:ncon] >= result.contact.includemargin[:ncon])
+      & (result.contact.adhesion[:ncon] == 0.0)
+    )
+    result.contact.exclude[:ncon] = np.where(
+      is_passive,
+      CONTACT_EXCLUDE_PASSIVE,
+      np.where(is_gap, CONTACT_EXCLUDE_GAP, CONTACT_EXCLUDE_INCLUDE),
+    )
+    if mjm.nflex > 0:
+      result.contact.flex[:ncon] = d.contact.flex[select].numpy()
+      result.contact.elem[:ncon] = d.contact.elem[select].numpy()
+      result.contact.vert[:ncon] = d.contact.vert[select].numpy()
+    result.contact.efc_address[:ncon] = contact_efc_address_ordered[:ncon]
 
-  result.M[:] = d.M.numpy()[world_id]
+  result.M[:] = world(d.M)
   _lay = m_block_layout(mjm)
   if _lay["scalar_tiles"] or _lay["gather_tiles"]:
     # Block factors do not use MuJoCo's LDL representation.
@@ -4344,24 +4374,24 @@ def get_data_into(
       mujoco.mj_factorM(mjm, result)
   else:
     # Pure sparse: qLD is exactly MuJoCo's nC LDL factor.
-    result.qLD[:] = d.qLD.numpy()[world_id]
+    result.qLD[:] = world(d.qLD)
 
   if nefc > 0:
     if is_sparse(mjm):
       efc_J = np.zeros((nefc_raw, mjm.nv))
+      J = world(d.efc.J)[0]
       mujoco.mju_sparse2dense(
         efc_J,
-        d.efc.J.numpy()[world_id, 0],
-        d.efc.J_rownnz.numpy()[world_id, :nefc_raw],
-        d.efc.J_rowadr.numpy()[world_id, :nefc_raw],
-        d.efc.J_colind.numpy()[world_id, 0],
+        J,
+        world(d.efc.J_rownnz)[:nefc_raw],
+        world(d.efc.J_rowadr)[:nefc_raw],
+        world(d.efc.J_colind)[0],
       )
       # groups with dense rows (see island.dense_width) keep them only there, in group-local columns
-      groups = d.island_groups
       if d.island_order:
-        _island_dense_rows(efc_J, d, groups, world_id)
+        _island_dense_rows(efc_J, J, d, world_id)
     else:
-      efc_J = d.efc.J.numpy()[world_id, :nefc_raw, : mjm.nv]
+      efc_J = world(d.efc.J)[:nefc_raw, : mjm.nv]
 
     # write to mujoco result (format depends on mj_isSparse)
     if mujoco.mj_isSparse(mjm):
@@ -4376,71 +4406,71 @@ def get_data_into(
       result.efc_J[: nefc * mjm.nv] = efc_J[efc_idx].flatten()
 
   # efc
-  result.efc_type[:] = d.efc.type.numpy()[world_id, efc_idx]
-  result.efc_id[:] = d.efc.id.numpy()[world_id, efc_idx]
-  result.efc_pos[:] = d.efc.pos.numpy()[world_id, efc_idx]
-  result.efc_margin[:] = d.efc.margin.numpy()[world_id, efc_idx]
-  result.efc_D[:] = d.efc.D.numpy()[world_id, efc_idx]
-  result.efc_vel[:] = d.efc.vel.numpy()[world_id, efc_idx]
-  result.efc_aref[:] = d.efc.aref.numpy()[world_id, efc_idx]
-  result.efc_frictionloss[:] = d.efc.frictionloss.numpy()[world_id, efc_idx]
-  result.efc_state[:] = d.efc.state.numpy()[world_id, efc_idx]
-  result.efc_force[:] = d.efc.force.numpy()[world_id, efc_idx]
+  result.efc_type[:] = efc_type[efc_idx]
+  result.efc_id[:] = world(d.efc.id)[efc_idx]
+  result.efc_pos[:] = world(d.efc.pos)[efc_idx]
+  result.efc_margin[:] = world(d.efc.margin)[efc_idx]
+  result.efc_D[:] = world(d.efc.D)[efc_idx]
+  result.efc_vel[:] = world(d.efc.vel)[efc_idx]
+  result.efc_aref[:] = world(d.efc.aref)[efc_idx]
+  result.efc_frictionloss[:] = world(d.efc.frictionloss)[efc_idx]
+  result.efc_state[:] = world(d.efc.state)[efc_idx]
+  result.efc_force[:] = world(d.efc.force)[efc_idx]
 
   # rne_postconstraint
-  result.cacc[:] = d.cacc.numpy()[world_id]
-  result.cfrc_int[:] = d.cfrc_int.numpy()[world_id]
-  result.cfrc_ext[:] = d.cfrc_ext.numpy()[world_id]
+  result.cacc[:] = world(d.cacc)
+  result.cfrc_int[:] = world(d.cfrc_int)
+  result.cfrc_ext[:] = world(d.cfrc_ext)
 
   # tendon
-  result.ten_length[:] = d.ten_length.numpy()[world_id]
+  result.ten_length[:] = world(d.ten_length)
   if mjm.ntendon > 0:
-    result.ten_J[:] = d.ten_J.numpy()[world_id]
-  result.ten_wrapadr[:] = d.ten_wrapadr.numpy()[world_id]
-  result.ten_wrapnum[:] = d.ten_wrapnum.numpy()[world_id]
-  result.wrap_obj[:] = d.wrap_obj.numpy()[world_id]
-  result.wrap_xpos[:] = d.wrap_xpos.numpy()[world_id]
+    result.ten_J[:] = world(d.ten_J)
+  result.ten_wrapadr[:] = world(d.ten_wrapadr)
+  result.ten_wrapnum[:] = world(d.ten_wrapnum)
+  result.wrap_obj[:] = world(d.wrap_obj)
+  result.wrap_xpos[:] = world(d.wrap_xpos)
 
   # sensors
-  result.sensordata[:] = d.sensordata.numpy()[world_id]
+  result.sensordata[:] = world(d.sensordata)
 
   # sleep
-  result.tree_asleep[:] = d.tree_asleep.numpy()[world_id]
-  result.tree_awake[:] = d.tree_awake.numpy()[world_id]
-  result.body_awake[:] = d.body_awake.numpy()[world_id]
+  result.tree_asleep[:] = world(d.tree_asleep)
+  result.tree_awake[:] = world(d.tree_awake)
+  result.body_awake[:] = world(d.body_awake)
 
   # discrete integrator
   if mjm.opt.integrator == types.IntegratorType.DISCRETE:
     result.efm_active = 1
     if result.efm_c is not None and result.efm_c.size == mjm.nv:
-      result.efm_c[:] = d.efm_c.numpy()[world_id]
+      result.efm_c[:] = world(d.efm_c)
     if result.efm_diag is not None and result.efm_diag.size == mjm.nv:
-      result.efm_diag[:] = d.efm_diag.numpy()[world_id]
+      result.efm_diag[:] = world(d.efm_diag)
 
   # islands
   result.nisland = nisland
-  result.nidof = d.nidof.numpy()[world_id]
+  result.nidof = nidof
   if d.tree_island.shape[1] > 0 and nisland:
-    result.tree_island[:] = d.tree_island.numpy()[world_id]
-    result.dof_island[:] = d.dof_island.numpy()[world_id]
-    result.island_idofadr[:nisland] = d.island_idofadr.numpy()[world_id, :nisland]
-    result.island_dofadr[:nisland] = d.island_dofadr.numpy()[world_id, :nisland]
-    result.island_nv[:nisland] = d.island_nv.numpy()[world_id, :nisland]
-    result.island_nefc[:nisland] = d.island_nefc.numpy()[world_id, :nisland]
-    result.island_ne[:nisland] = d.island_ne.numpy()[world_id, :nisland]
-    result.island_nf[:nisland] = d.island_nf.numpy()[world_id, :nisland]
-    result.island_iefcadr[:nisland] = d.island_iefcadr.numpy()[world_id, :nisland]
+    result.tree_island[:] = world(d.tree_island)
+    result.dof_island[:] = world(d.dof_island)
+    result.island_idofadr[:nisland] = world(d.island_idofadr)[:nisland]
+    result.island_dofadr[:nisland] = world(d.island_dofadr)[:nisland]
+    result.island_nv[:nisland] = world(d.island_nv)[:nisland]
+    result.island_nefc[:nisland] = world(d.island_nefc)[:nisland]
+    result.island_ne[:nisland] = world(d.island_ne)[:nisland]
+    result.island_nf[:nisland] = world(d.island_nf)[:nisland]
+    result.island_iefcadr[:nisland] = world(d.island_iefcadr)[:nisland]
     nv = mjm.nv
-    result.map_dof2idof[:nv] = d.map_dof2idof.numpy()[world_id, :nv]
-    result.map_idof2dof[:nv] = d.map_idof2dof.numpy()[world_id, :nv]
-    result.efc_island[:] = d.efc.island.numpy()[world_id, efc_idx]
-    result.map_efc2iefc[:nefc] = d.map_efc2iefc.numpy()[world_id, efc_idx]
+    result.map_dof2idof[:nv] = world(d.map_dof2idof)[:nv]
+    result.map_idof2dof[:nv] = world(d.map_idof2dof)[:nv]
+    result.efc_island[:] = world(d.efc.island)[efc_idx]
+    result.map_efc2iefc[:nefc] = world(d.map_efc2iefc)[efc_idx]
     # remap island-to-efc indices to match compacted/reordered efc_idx
     old_to_new = np.full(nefc_raw, -1, dtype=np.int32)
     old_to_new[efc_idx] = np.arange(nefc, dtype=np.int32)
     niefc = min(int(result.island_nefc[:nisland].sum()), nefc)
     result.map_iefc2efc[:nefc] = 0
-    result.map_iefc2efc[:niefc] = old_to_new[d.map_iefc2efc.numpy()[world_id, :niefc]]
+    result.map_iefc2efc[:niefc] = old_to_new[world(d.map_iefc2efc)[:niefc]]
 
 
 def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
