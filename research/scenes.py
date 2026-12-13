@@ -82,7 +82,7 @@ def _adhesion(count, gripper):
       </body>"""
   return f"""
     <mujoco model="suction">
-      <option solver="CG" iterations="10" jacobian="sparse" cone="elliptic" timestep=".001"/>
+      <option solver="CG" iterations="{50 if gripper else 10}" jacobian="sparse" cone="elliptic" timestep=".001"/>
       <worldbody>
         <geom type="plane" size="1 1 .01" contype="2" conaffinity="1"/>
         {assembly}
