@@ -789,6 +789,37 @@ def m_block_layout(mjm: mujoco.MjModel) -> dict:
   }
 
 
+def _mass_block_indices(mjm: mujoco.MjModel, starts: np.ndarray, size: int) -> tuple[np.ndarray, np.ndarray]:
+  """Return CSR indices and a validity mask for a batch of symmetric diagonal blocks."""
+  dofs = starts[:, None] + np.arange(size, dtype=np.int32)
+  i, j = dofs[:, :, None], dofs[:, None, :]
+  row, col = np.maximum(i, j), np.minimum(i, j)
+  # In a tree-sparse row, ancestor j is at offset M_rownnz[j] - 1.
+  # Clamp to the diagonal before checking membership for unrelated DOFs.
+  adr = mjm.M_rowadr[row] + np.minimum(mjm.M_rownnz[row], mjm.M_rownnz[col]) - 1
+  return adr, mjm.M_colind[adr] == col
+
+
+def _pack_mass_blocks(mjm: mujoco.MjModel, mjd: mujoco.MjData, lay: dict, qLD: np.ndarray):
+  """Pack upper Cholesky factors of the dense blocks without expanding the full mass matrix."""
+  for tiles in (lay["scalar_tiles"], lay["gather_tiles"]):
+    for size, starts in tiles.items():
+      starts = np.asarray(starts, dtype=np.int32)
+      starts = starts[lay["dof_adr"][starts] >= 0]  # compact blocks have no stored factor
+      # Bound scratch space even when there are many independent trees.
+      batch = max(1, 65536 // (size * size))
+      for first in range(0, len(starts), batch):
+        group = starts[first : first + batch]
+        adr, present = _mass_block_indices(mjm, group, size)
+        blocks = np.where(present, mjd.M[adr], 0.0)
+        active = blocks.any(axis=(1, 2))
+        if not active.any():
+          continue
+        factors = np.linalg.cholesky(blocks[active]).swapaxes(1, 2)
+        offsets = lay["dof_adr"][group[active]]
+        qLD[offsets[:, None] + np.arange(size * size)] = factors.reshape(-1, size * size)
+
+
 def _lowest_common_ancestor(body_parentid: np.ndarray, body1: int, body2: int) -> int:
   """Returns the deepest body that is an ancestor of both bodies (0 if only the world is shared)."""
   while body1 != body2:
@@ -4089,16 +4120,7 @@ def put_data(
   # its sparse-block entries are read by the solve).
   qLD = np.zeros(qld_total, dtype=np.float32)
   if lay["total"]:
-    Mfull = np.zeros((mjm.nv, mjm.nv))
-    mujoco.mju_sym2dense(Mfull, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
-    for size, starts in list(lay["scalar_tiles"].items()) + list(lay["gather_tiles"].items()):
-      for start in starts:
-        off = lay["dof_adr"][start]
-        if off < 0:
-          continue
-        blk = Mfull[start : start + size, start : start + size]
-        if blk.any():
-          qLD[off : off + size * size] = np.linalg.cholesky(blk).T.reshape(-1)
+    _pack_mass_blocks(mjm, mjd, lay, qLD)
   if lay["has_sparse"]:
     qLD[lay["total"] :] = mjd.qLD
   d.qLD = wp.array(np.full((nworld, qld_total), qLD), dtype=float)
