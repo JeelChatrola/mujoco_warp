@@ -21,6 +21,7 @@ from typing import Any, Tuple
 import warp as wp
 
 from mujoco_warp._src.math import quat_to_mat
+from mujoco_warp._src.math import upper_tri_index
 from mujoco_warp._src.math import upper_trid_index
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import ContactType
@@ -95,6 +96,25 @@ def lookup_pairid(dense: wp.array[wp.vec2i], adr: wp.array[int], bits: wp.array[
   return dense[idx]
 
 
+@wp.func
+def geom_pairid(
+  # Model:
+  ngeom: int,
+  # In:
+  dense: wp.array[wp.vec2i],
+  adr: wp.array[int],
+  bits: wp.array[wp.uint8],
+  diag: wp.array[wp.vec2i],
+  g1: int,
+  g2: int,
+) -> wp.vec2i:
+  if g1 == g2:
+    if diag.shape[0] > 0:
+      return diag[g1]
+    return wp.vec2i(-2, -1)
+  return lookup_pairid(dense, adr, bits, upper_tri_index(ngeom, wp.min(g1, g2), wp.max(g1, g2)))
+
+
 @wp.kernel(enable_backward=False)
 def _expand_nxn(
   # Model:
@@ -103,6 +123,7 @@ def _expand_nxn(
   nxn_pairid_dense: wp.array[wp.vec2i],
   nxn_pairid_adr: wp.array[int],
   nxn_contact_mask: wp.array[wp.uint8],
+  nxn_pairid_diag: wp.array[wp.vec2i],
   nxn_rowadr: wp.array[int],
   # Out:
   geoms_out: wp.array[wp.vec2i],
@@ -112,6 +133,16 @@ def _expand_nxn(
   i = wp.tid()
   start = int((wp.int64(i) * wp.int64(2 * ngeom - i - 1)) // wp.int64(2))
   offset = int(nxn_rowadr[i])
+  if i == ngeom - 1:
+    # Optional final range, kept after the strict upper triangle as in eager NxN.
+    for g in range(ngeom):
+      pairid = nxn_pairid_diag[g]
+      if pairid[0] >= 0 or pairid[1] >= 0:
+        geoms_out[offset] = wp.vec2i(g, g)
+        bodies_out[offset] = wp.vec2i(geom_bodyid[g], geom_bodyid[g])
+        ids_out[offset] = pairid
+        offset += 1
+    return
   for j in range(i + 1, ngeom):
     idx = start + j - i - 1
     if packed_pairid(nxn_contact_mask, idx)[0] == -1:

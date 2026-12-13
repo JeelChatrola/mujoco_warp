@@ -2170,6 +2170,92 @@ class CollisionTest(parameterized.TestCase):
     self.assertEqual(int(d.ncollision.numpy()[0]), 3 * nworld)
     self.assertEqual(np.count_nonzero(d.contact.type.numpy()[: 3 * nworld] & int(types.ContactType.CONSTRAINT)), nworld)
 
+  @parameterized.product(nworld=(1, 2), count=(0, 1, 720))
+  def test_self_probe(self, nworld, count):
+    """A body sensor can include its own target geom, even with no off-diagonal pairs."""
+    other = '<geom size=".1" pos=".33 0 0"/>' if count else ""
+    copies = ""
+    if count > 1:
+      copies = f"""
+        <replicate count="{count}" offset=".3 0 0">
+          <body pos="5 0 0"><joint/><geom size=".1"/></body>
+        </replicate>
+      """
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="CG" jacobian="sparse"/>
+        <worldbody>
+          <body name="x" pos=".4 .1 .3">
+            <freejoint/><geom name="a" size=".14"/>{other}
+          </body>
+          {copies}
+        </worldbody>
+        <sensor>
+          <distance body1="x" geom2="a" cutoff="1"/>
+          <normal geom1="a" body2="x" cutoff="1"/>
+          <fromto body1="x" geom2="a" cutoff="1"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=48,
+    )
+    expected = [mjd.sensordata.copy()]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, :3] = [-0.1, 0.7, 0.2]
+      d.qpos.assign(qpos)
+      mjd.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd)
+      expected.append(mjd.sensordata.copy())
+      mjw.kinematics(m, d)
+    for mode in (BroadphaseType.SAP_TILE, BroadphaseType.SAP_SEGMENTED, BroadphaseType.NXN):
+      m.opt.broadphase = mode
+      d.sensordata.fill_(wp.inf)
+      mjw.collision(m, d)
+      mjw.sensor_pos(m, d)
+      np.testing.assert_allclose(d.sensordata.numpy(), expected, atol=1e-6)
+      self.assertEqual(int(d.nacon.numpy()[0]), (1 + int(bool(count))) * nworld)
+    self.assertEqual(m.nxn_pairid.size, mjm.ngeom * (mjm.ngeom - 1) // 2)
+    np.testing.assert_array_equal(m.nxn_geom_pair_filtered.numpy()[-1], [0, 0])
+    np.testing.assert_array_equal(m.nxn_pairid_filtered.numpy()[-1], [-2, 0])
+
+  @parameterized.parameters(1, 2)
+  def test_explicit_self_pair(self, nworld):
+    """An explicit diagonal pair can also serve a collision sensor."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="x"><freejoint/><geom name="a" size=".1"/></body>
+        </worldbody>
+        <contact><pair geom1="a" geom2="a"/></contact>
+        <sensor><distance geom1="a" body2="x" cutoff="1"/></sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=48,
+    )
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 0] += 0.5
+      d.qpos.assign(qpos)
+    for mode in BroadphaseType:
+      m.opt.broadphase = mode
+      d.sensordata.fill_(wp.inf)
+      mjw.forward(m, d)
+      self.assertEqual(int(d.nacon.numpy()[0]), nworld)
+      np.testing.assert_array_equal(d.nefc.numpy(), mjd.nefc)
+      np.testing.assert_allclose(d.sensordata.numpy(), np.tile(mjd.sensordata, (nworld, 1)), atol=1e-6)
+      for world in range(nworld):
+        result = mujoco.MjData(mjm)
+        mjw.get_data_into(result, mjm, d, world)
+        np.testing.assert_array_equal(result.contact.geom, mjd.contact.geom)
+        np.testing.assert_array_equal(result.contact.exclude, mjd.contact.exclude)
+
   @parameterized.product(nworld=(1, 2), count=(509, 720))
   def test_paged_pair_ids(self, nworld, count):
     """A contact override, a sensor-only pair and an ordinary contact span two ID pages."""

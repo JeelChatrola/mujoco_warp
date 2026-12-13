@@ -24,7 +24,7 @@ from mujoco_warp._src import ray
 from mujoco_warp._src import smooth
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
-from mujoco_warp._src.collision_core import lookup_pairid
+from mujoco_warp._src.collision_core import geom_pairid
 from mujoco_warp._src.collision_sdf import get_sdf_params
 from mujoco_warp._src.collision_sdf import sdf
 from mujoco_warp._src.island import is_repeated_fixed_support_efc
@@ -924,6 +924,7 @@ def _sensor_pos(
   nxn_pairid_dense: wp.array[wp.vec2i],
   nxn_pairid_adr: wp.array[int],
   nxn_contact_mask: wp.array[wp.uint8],
+  nxn_pairid_diag: wp.array[wp.vec2i],
   sensor_pos_adr: wp.array[int],
   # Data in:
   time_in: wp.array[float],
@@ -1071,11 +1072,9 @@ def _sensor_pos(
       for geom2 in range(n2):
         geomid2 = id2 + geom2
 
-        if geomid1 <= geomid2:
-          pairid = math.upper_tri_index(ngeom, geomid1, geomid2)
-        else:
-          pairid = math.upper_tri_index(ngeom, geomid2, geomid1)
-        collisionid = lookup_pairid(nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, pairid)[1]
+        collisionid = geom_pairid(ngeom, nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, nxn_pairid_diag, geomid1, geomid2)[
+          1
+        ]
         packed = sensor_collision_in[worldid, collisionid]
         if packed != ~wp.uint64(0):
           conid = int(wp.uint32(packed))
@@ -1166,6 +1165,7 @@ def _sensor_collision(
   nxn_pairid_dense: wp.array[wp.vec2i],
   nxn_pairid_adr: wp.array[int],
   nxn_contact_mask: wp.array[wp.uint8],
+  nxn_pairid_diag: wp.array[wp.vec2i],
   # Data in:
   contact_dist_in: wp.array[float],
   contact_geom_in: wp.array[wp.vec2i],
@@ -1184,12 +1184,7 @@ def _sensor_collision(
     return
 
   geom = contact_geom_in[conid]
-  if geom[0] <= geom[1]:
-    pairid = math.upper_tri_index(ngeom, geom[0], geom[1])
-  else:
-    pairid = math.upper_tri_index(ngeom, geom[1], geom[0])
-
-  collisionid = lookup_pairid(nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, pairid)[1]
+  collisionid = geom_pairid(ngeom, nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, nxn_pairid_diag, geom[0], geom[1])[1]
 
   # Pack ordered float32 distance bits above unique contact index for exact min reduction.
   worldid = contact_worldid_in[conid]
@@ -1307,6 +1302,7 @@ def _compute_sensor_pos(
           m.nxn_pairid_dense,
           m.nxn_pairid_adr,
           m.nxn_contact_mask,
+          m.nxn_pairid_diag,
           d.contact.dist,
           d.contact.geom,
           d.contact.worldid,
@@ -1351,6 +1347,7 @@ def _compute_sensor_pos(
       m.nxn_pairid_dense,
       m.nxn_pairid_adr,
       m.nxn_contact_mask,
+      m.nxn_pairid_diag,
       m.sensor_pos_adr,
       d.time,
       d.energy,
