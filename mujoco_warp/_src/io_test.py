@@ -608,6 +608,28 @@ class IOTest(parameterized.TestCase):
     with self.assertWarns(DeprecationWarning):
       mjwarp.put_data(mjm, mujoco.MjData(mjm), nvmax=4)
 
+  def test_body_branch_paths(self):
+    """Copy the active prefix at a leaf, including when the next branch is much shorter."""
+    for xml, branches, starts in (
+      ("", [], [0]),
+      ("<body/><body/>", [1, 2], [0, 1, 2]),
+      ("<body><body><body/><body/></body><body/></body><body/>", [1, 2, 3, 1, 2, 4, 1, 5, 6], [0, 3, 6, 8, 9]),
+    ):
+      m = put_model(mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{xml}</worldbody></mujoco>"))
+      np.testing.assert_array_equal(m.body_branches.numpy(), branches)
+      np.testing.assert_array_equal(m.body_branch_start.numpy(), starts)
+      self.assertEqual(m.nbranch, len(starts) - 1)
+
+  def test_deep_body_chain(self):
+    """A valid model can be deeper than the Python call stack."""
+    spec = mujoco.MjSpec()
+    body = spec.worldbody
+    for _ in range(1000):
+      body = body.add_body()
+    model = put_model(spec.compile())
+    np.testing.assert_array_equal(model.body_branches.numpy(), np.arange(1, 1001))
+    np.testing.assert_array_equal(model.body_branch_start.numpy(), [0, 1000])
+
   def test_max_efc_J_rownnz(self):
     """Bound constraint rows by the widest contact, equality, friction or limit row."""
     mjm = mujoco.MjModel.from_xml_string(
