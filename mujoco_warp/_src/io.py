@@ -2055,14 +2055,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   for tile in gather_tiles:
     sz = tile.size
     starts = np.array(_lay["gather_tiles"][sz], dtype=np.int32)
-    dofs = starts[:, None] + np.arange(sz)[None, :]  # (nblock, sz) global dof per block row
-    gi = dofs[:, :, None]  # (nblock, sz, 1)
-    gj = dofs[:, None, :]  # (nblock, 1, sz)
-    # In a tree-sparse row, ancestor j is at offset M_rownnz[j] - 1.
-    # Clamp to the diagonal before checking membership for unrelated DOFs.
-    row, col = np.maximum(gi, gj), np.minimum(gi, gj)
-    adr = mjm.M_rowadr[row] + np.minimum(mjm.M_rownnz[row], mjm.M_rownnz[col]) - 1
-    elemid = np.where(mjm.M_colind[adr] == col, adr, mjm.nC)
+    adr, present = _mass_block_indices(mjm, starts, sz)
+    elemid = np.where(present, adr, mjm.nC)
     tile.elemid = wp.array(elemid.reshape(-1).astype(np.int32), dtype=int)
 
   # indices for sparse qD_fullm (used in RNE derivatives)
