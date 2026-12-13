@@ -731,18 +731,18 @@ def _kinematics_lanes_launch(m: Model, d: Data):
 def _branch_traversal(m: Model, d: Data, enable_sleep: bool):
   # Sleeping branches use the leaf's tree to decide whether to process the whole path.
   paths = ((m.body_branches, m.body_branch_start),)
-  if enable_sleep or not m.branch_stages:
+  if enable_sleep or not m.branch_bodies:
     return paths
 
   # Splitting reduces work but also parallelism, and needs an extra launch per fork level.
   visits = m.body_branches.size * d.nworld
-  extra = len(m.branch_stages) - 1
+  extra = len(m.branch_bodies) - 1
   if d.qpos.device.is_cuda:
     if m.nbranch < 1024 or m.nbranch * d.nworld < 131072 or visits < 8388608 * extra:
       return paths
   elif visits < 8192 * extra:
     return paths
-  return m.branch_stages
+  return zip(m.branch_bodies, m.branch_offsets)
 
 
 @event_scope
