@@ -437,6 +437,7 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
     pair_margin: wp.array2d[float],
     bvh_next: wp.array[int],
     nxn_pairid_dense: wp.array[wp.vec2i],
+    nxn_pairid_adr: wp.array[int],
     nxn_contact_mask: wp.array[wp.uint8],
     mesh_graphvert: wp.array[wp.vec3],
     # Data in:
@@ -485,9 +486,9 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
 
       # Filter out non-colliding pairs via L1-cached Model lookup before per-world pose loads
       if g1 < g3:
-        pid = lookup_pairid(nxn_pairid_dense, nxn_contact_mask, upper_tri_index(ngeom, g1, g3))[0]
+        pid = lookup_pairid(nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, upper_tri_index(ngeom, g1, g3))[0]
       else:
-        pid = lookup_pairid(nxn_pairid_dense, nxn_contact_mask, upper_tri_index(ngeom, g3, g1))[0]
+        pid = lookup_pairid(nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, upper_tri_index(ngeom, g3, g1))[0]
       if pid < -1:
         continue
 
@@ -852,6 +853,7 @@ def _speculative_narrowphase(
     pair_friction: wp.array2d[vec5],
     bvh_next: wp.array[int],
     nxn_pairid_dense: wp.array[wp.vec2i],
+    nxn_pairid_adr: wp.array[int],
     nxn_contact_mask: wp.array[wp.uint8],
     mesh_graphvert: wp.array[wp.vec3],
     # Data in:
@@ -1259,6 +1261,7 @@ def _speculative_narrowphase(
             pair_margin,
             bvh_next,
             nxn_pairid_dense,
+            nxn_pairid_adr,
             nxn_contact_mask,
             mesh_graphvert,
             geom_xpos_in,
@@ -1524,6 +1527,7 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.pair_friction,
       m.bvh_next,
       m.nxn_pairid_dense,
+      m.nxn_pairid_adr,
       m.nxn_contact_mask,
       m.mesh_graphvert,
       d.geom_xpos,

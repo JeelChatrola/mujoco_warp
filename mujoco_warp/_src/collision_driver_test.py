@@ -2200,6 +2200,59 @@ class CollisionTest(parameterized.TestCase):
     self.assertEqual(np.sum(np.all(pairs == [256, 258], axis=1)), nworld)
     self.assertNotIn("nxn_pairid", vars(m))
 
+  @parameterized.product(nworld=(1, 2), count=(509, 720))
+  def test_paged_pair_ids(self, nworld, count):
+    """A contact override, a sensor-only pair and an ordinary contact span two ID pages."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="CG" jacobian="sparse"/>
+        <worldbody>
+          <body name="A"><freejoint/><geom name="a" size=".1" contype="0" conaffinity="0"/></body>
+          <replicate count="{count}" offset=".3 0 0">
+            <body pos="5 0 0"><joint/><geom size=".1"/></body>
+          </replicate>
+          <body pos=".165 .06 0"><freejoint/><geom name="b" size=".1"/></body>
+          <body pos=".165 -.06 0"><freejoint/><geom name="c" size=".1"/></body>
+        </worldbody>
+        <contact><pair geom1="a" geom2="b" condim="6"/></contact>
+        <sensor>
+          <distance geom1="b" geom2="a" cutoff="1"/>
+          <normal body1="A" geom2="b" cutoff="1"/>
+          <fromto geom1="c" geom2="a" cutoff="1"/>
+          <distance geom1="b" geom2="c" cutoff="1"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=48,
+    )
+    expected = [mjd.sensordata.copy()]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 0] = 0.03
+      d.qpos.assign(qpos)
+      mjd.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd)
+      expected.append(mjd.sensordata.copy())
+      mjw.kinematics(m, d)
+
+    self.assertEqual(m.nxn_pairid_dense.size, 512)
+    for mode in (BroadphaseType.SAP_TILE, BroadphaseType.SAP_SEGMENTED, BroadphaseType.NXN):
+      m.opt.broadphase = mode
+      d.sensordata.fill_(wp.inf)
+      mjw.collision(m, d)
+      mjw.sensor_pos(m, d)
+      np.testing.assert_allclose(d.sensordata.numpy(), expected, atol=1e-6)
+      self.assertEqual(int(d.nacon.numpy()[0]), 3 * nworld)
+      if mode != BroadphaseType.NXN:
+        self.assertNotIn("_nxn_tables", vars(m))
+    ids = m.nxn_pairid.numpy()
+    np.testing.assert_array_equal(ids[:count], np.tile([-2, -1], (count, 1)))
+    np.testing.assert_array_equal(ids[[count, count + 1, -1]], [[0, 0], [-2, 1], [-1, 2]])
+    np.testing.assert_array_equal(m.nxn_pairid_filtered.numpy(), ids[count:])
+
   @parameterized.parameters(list(BroadphaseType))
   def test_contact_pair(self, broadphase):
     """Tests contact pair."""

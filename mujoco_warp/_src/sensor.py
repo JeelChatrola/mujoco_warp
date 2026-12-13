@@ -25,6 +25,7 @@ from mujoco_warp._src import smooth
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
 from mujoco_warp._src.block_cholesky import ctz64
+from mujoco_warp._src.collision_core import lookup_pairid
 from mujoco_warp._src.collision_sdf import get_sdf_params
 from mujoco_warp._src.collision_sdf import sdf
 from mujoco_warp._src.island import is_repeated_fixed_support_efc
@@ -1296,6 +1297,8 @@ def _sensor_pos(
   sensor_dim: wp.array[int],
   sensor_cutoff: wp.array[float],
   nxn_pairid_dense: wp.array[wp.vec2i],
+  nxn_pairid_adr: wp.array[int],
+  nxn_contact_mask: wp.array[wp.uint8],
   sensor_pos_adr: wp.array[int],
   # Data in:
   time_in: wp.array[float],
@@ -1447,7 +1450,7 @@ def _sensor_pos(
           pairid = math.upper_tri_index(ngeom, geomid1, geomid2)
         else:
           pairid = math.upper_tri_index(ngeom, geomid2, geomid1)
-        collisionid = nxn_pairid_dense[pairid][1]
+        collisionid = lookup_pairid(nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, pairid)[1]
         packed = sensor_collision_in[worldid, collisionid]
         if packed != ~wp.uint64(0):
           conid = int(wp.uint32(packed))
@@ -1536,6 +1539,8 @@ def _sensor_collision(
   # Model:
   ngeom: int,
   nxn_pairid_dense: wp.array[wp.vec2i],
+  nxn_pairid_adr: wp.array[int],
+  nxn_contact_mask: wp.array[wp.uint8],
   # Data in:
   contact_dist_in: wp.array[float],
   contact_geom_in: wp.array[wp.vec2i],
@@ -1559,7 +1564,7 @@ def _sensor_collision(
   else:
     pairid = math.upper_tri_index(ngeom, geom[1], geom[0])
 
-  collisionid = nxn_pairid_dense[pairid][1]
+  collisionid = lookup_pairid(nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, pairid)[1]
 
   # Pack ordered float32 distance bits above unique contact index for exact min reduction.
   worldid = contact_worldid_in[conid]
@@ -1768,6 +1773,8 @@ def _compute_sensor_pos(
         inputs=[
           m.ngeom,
           m.nxn_pairid_dense,
+          m.nxn_pairid_adr,
+          m.nxn_contact_mask,
           d.contact.dist,
           d.contact.geom,
           d.contact.worldid,
@@ -1810,6 +1817,8 @@ def _compute_sensor_pos(
       m.sensor_dim,
       m.sensor_cutoff,
       m.nxn_pairid_dense,
+      m.nxn_pairid_adr,
+      m.nxn_contact_mask,
       m.sensor_pos_adr,
       d.time,
       d.energy,

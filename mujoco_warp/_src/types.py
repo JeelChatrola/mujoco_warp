@@ -1888,7 +1888,8 @@ class Model:
     jnt_limited_ball_adr: limited/ball jntadr
     dof_subtree: half-open interval of bodies moved by each DOF (nv, 2)
     nxn_geom_list: eligible geom IDs for eager NxN broadphase
-    nxn_pairid_dense: contact and collision sensor IDs, empty for packed eligibility masks
+    nxn_pairid_dense: contact and collision sensor IDs, dense or paged
+    nxn_pairid_adr: page offsets for sparse ID overrides, -1 for mask-only pages
     nxn_contact_mask: one eligibility bit per geom pair, empty for dense IDs
     nxn_rowadr: output offset per row for deferred NxN pairs
     nxn_pairid_list: contact and sensor IDs for eager NxN broadphase
@@ -2565,6 +2566,7 @@ class Model:
   dof_subtree: array("nv", wp.vec2i)
   nxn_geom_list: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_pairid_dense: array("nnxn_pairid_dense", wp.vec2i)
+  nxn_pairid_adr: array("nnxn_pairid_adr", int)
   nxn_contact_mask: array("nnxn_contact_mask", wp.uint8)
   nxn_rowadr: array("nnxn_rowadr", int)
   nxn_pairid_list: array("nnxn_geom_pair_filtered", wp.vec2i)
@@ -2723,12 +2725,12 @@ class Model:
     device = self.nxn_rowadr.device
     geoms = wp.empty(count, dtype=wp.vec2i, device=device)
     bodies = wp.empty_like(geoms)
-    ids = wp.full(count, wp.vec2i(-1, -1), dtype=wp.vec2i, device=device)
+    ids = wp.empty_like(geoms)
     wp.launch(
       collision_core._expand_nxn,
       dim=self.ngeom - 1,
-      inputs=[self.ngeom, self.geom_bodyid, self.nxn_contact_mask, self.nxn_rowadr],
-      outputs=[geoms, bodies],
+      inputs=[self.ngeom, self.geom_bodyid, self.nxn_pairid_dense, self.nxn_pairid_adr, self.nxn_contact_mask, self.nxn_rowadr],
+      outputs=[geoms, bodies, ids],
       device=device,
     )
     return geoms, ids, bodies
@@ -2765,7 +2767,13 @@ class Model:
 
     device = self.nxn_contact_mask.device
     result = wp.empty(self.ngeom * (self.ngeom - 1) // 2, dtype=wp.vec2i, device=device)
-    wp.launch(collision_core._expand_pairids, dim=result.size, inputs=[self.nxn_contact_mask], outputs=[result], device=device)
+    wp.launch(
+      collision_core._expand_pairids,
+      dim=result.size,
+      inputs=[self.nxn_pairid_dense, self.nxn_pairid_adr, self.nxn_contact_mask],
+      outputs=[result],
+      device=device,
+    )
     return result
 
   @cached_property

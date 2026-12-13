@@ -85,8 +85,12 @@ def packed_pairid(bits: wp.array[wp.uint8], idx: int) -> wp.vec2i:
 
 
 @wp.func
-def lookup_pairid(dense: wp.array[wp.vec2i], bits: wp.array[wp.uint8], idx: int) -> wp.vec2i:
+def lookup_pairid(dense: wp.array[wp.vec2i], adr: wp.array[int], bits: wp.array[wp.uint8], idx: int) -> wp.vec2i:
   if bits.shape[0] > 0:
+    if adr.shape[0] > 0:
+      offset = adr[idx >> 8]
+      if offset >= 0:
+        return dense[offset + (idx & 255)]
     return packed_pairid(bits, idx)
   return dense[idx]
 
@@ -96,26 +100,31 @@ def _expand_nxn(
   # Model:
   ngeom: int,
   geom_bodyid: wp.array[int],
+  nxn_pairid_dense: wp.array[wp.vec2i],
+  nxn_pairid_adr: wp.array[int],
   nxn_contact_mask: wp.array[wp.uint8],
   nxn_rowadr: wp.array[int],
   # Out:
   geoms_out: wp.array[wp.vec2i],
   bodies_out: wp.array[wp.vec2i],
+  ids_out: wp.array[wp.vec2i],
 ):
   i = wp.tid()
   start = int((wp.int64(i) * wp.int64(2 * ngeom - i - 1)) // wp.int64(2))
   offset = int(nxn_rowadr[i])
   for j in range(i + 1, ngeom):
-    if packed_pairid(nxn_contact_mask, start + j - i - 1)[0] == -1:
+    idx = start + j - i - 1
+    if packed_pairid(nxn_contact_mask, idx)[0] == -1:
+      ids_out[offset] = lookup_pairid(nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, idx)
       geoms_out[offset] = wp.vec2i(i, j)
       bodies_out[offset] = wp.vec2i(geom_bodyid[i], geom_bodyid[j])
       offset += 1
 
 
 @wp.kernel(enable_backward=False)
-def _expand_pairids(bits: wp.array[wp.uint8], out: wp.array[wp.vec2i]):
+def _expand_pairids(dense: wp.array[wp.vec2i], adr: wp.array[int], bits: wp.array[wp.uint8], out: wp.array[wp.vec2i]):
   idx = wp.tid()
-  out[idx] = packed_pairid(bits, idx)
+  out[idx] = lookup_pairid(dense, adr, bits, idx)
 
 
 @wp.func
