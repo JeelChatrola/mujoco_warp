@@ -540,16 +540,18 @@ class IslandSolverTest(parameterized.TestCase):
     ctx = island_solver.solve(m, d)
     g = island.group_buffers(m, d)
     nisland = g.ngroup.numpy()[0]
-    grad_true = ctx.Ma.numpy()[0] - ctx.qfrc_smooth.numpy()[0] - ctx.frc.numpy()[0]
+    ma, smooth, frc = ctx.Ma.numpy()[0], ctx.qfrc_smooth.numpy()[0], ctx.frc.numpy()[0]
     grad, scale = ctx.grad.numpy()[0, :, 0], ctx.grad_scale.numpy()[0, :nisland]
     vbase, nv = ctx.vbase.numpy()[0, :nisland], g.group_nv.numpy()[0, :nisland]
     for i in range(nisland):
       rows = slice(vbase[i], vbase[i] + nv[i])
+      # Only active rows are initialized. Leave the padding out of the subtraction.
+      grad_true = ma[rows] - smooth[rows] - frc[rows]
       # the gradient is a difference of force terms: its float32 noise scales with them, not with
       # the (converged, near zero) gradient
-      forces = max(np.abs(t[rows]).max() for t in (ctx.Ma.numpy()[0], ctx.qfrc_smooth.numpy()[0], ctx.frc.numpy()[0]))
+      forces = max(np.abs(t[rows]).max() for t in (ma, smooth, frc))
       atol = 1e-4 + 1e-5 * forces
-      np.testing.assert_allclose(scale[i] * grad[rows], grad_true[rows], rtol=1e-3, atol=atol, err_msg=f"island {i}")
+      np.testing.assert_allclose(scale[i] * grad[rows], grad_true, rtol=1e-3, atol=atol, err_msg=f"island {i}")
     self.assertTrue(np.any(np.abs(scale - 1.0) > 1e-3))
 
   def test_islands_converge_independently(self):
