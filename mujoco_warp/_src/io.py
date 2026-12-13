@@ -1488,7 +1488,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   # precalculated geom pairs
   geom1, geom2, nxn_pairid_contact = _nxn_pairid_contact(mjm)
   m.nxn_geom_pair = np.stack((geom1, geom2), axis=1)
-  m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (geom1, geom2, nxn_pairid_contact), body_isdofancestor[:, : mjm.nv])
+  m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (geom1, geom2, nxn_pairid_contact))
 
   sensor_collision_adr = np.nonzero(is_collision_sensor)[0]
   collision_sensor_adr = np.full(mjm.nsensor, -1)
@@ -3277,32 +3277,83 @@ def _body_set_nnz(mjm: mujoco.MjModel, bodies) -> int:
   return len(active_dofs)
 
 
+def _independent_contact_width(mjm: mujoco.MjModel, depth: np.ndarray) -> int | None:
+  """Return the exact maximum if the deepest compatible chains lie in different trees."""
+  if mjm.npair or mjm.nexclude or mjm.nmocap:
+    return None
+
+  # Each mask bit admits pairs from a contype set and a conaffinity set. Their
+  # longest chains give an upper bound. Two different trees attain it because
+  # they share no DOFs and cannot be filtered as a parent and child.
+  contype = mjm.geom_contype.view(np.uint32)
+  conaffinity = mjm.geom_conaffinity.view(np.uint32)
+  bits = int(np.bitwise_or.reduce(contype) & np.bitwise_or.reduce(conaffinity))
+  width = 0
+  while bits:
+    bit = bits & -bits
+    bits ^= bit
+    a = mjm.geom_bodyid[(contype & bit) != 0]
+    b = mjm.geom_bodyid[(conaffinity & bit) != 0]
+    da, db = depth[a], depth[b]
+    ma, mb = da.max(), db.max()
+    if ma + mb <= width:
+      continue
+    ta = mjm.body_treeid[a[da == ma]]
+    tb = mjm.body_treeid[b[db == mb]]
+    if np.all(ta == ta[0]) and np.all(tb == ta[0]):
+      return None
+    width = int(ma + mb)
+  return width
+
+
+def _rigid_contact_width(mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray, np.ndarray] | None) -> int:
+  """Count the DOFs that move at least one body of a colliding pair."""
+  depth = mjm.body_dofnum.copy()
+  for body, parent in enumerate(mjm.body_parentid[1:], 1):
+    depth[body] += depth[parent]
+
+  if nxn_pair is None:
+    width = _independent_contact_width(mjm, depth)
+    if width is not None:
+      return width
+    nxn_pair = _nxn_pairid_contact(mjm)
+
+  geom1, geom2, pairid = nxn_pair
+  contact = pairid > -2
+  a = mjm.geom_bodyid[geom1[contact]]
+  b = mjm.geom_bodyid[geom2[contact]]
+  total = depth[a] + depth[b]
+  shared = mjm.body_treeid[a] == mjm.body_treeid[b]
+  # A union contains each chain. For different trees it contains their sum.
+  width = int(max(depth[a].max(initial=0), depth[b].max(initial=0), total.max(where=~shared, initial=0)))
+  if width == mjm.nv:
+    return width
+
+  # Only shared trees that can still improve the maximum need a common ancestor.
+  # Parents precede children, so advancing the larger body id finds the LCA.
+  keep = shared & (total > width)
+  a, b, total = a[keep], b[keep], total[keep]
+  while a.size:
+    same = a == b
+    width = max(width, int((total[same] - depth[a[same]]).max(initial=0)))
+    keep = ~same & (total > width)
+    a, b, total = a[keep], b[keep], total[keep]
+    a, b = np.minimum(a, b), mjm.body_parentid[np.maximum(a, b)]
+
+  return width
+
+
 def _calculate_max_contact_nnz(
   mjm: mujoco.MjModel,
   nxn_pair: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
-  body_isdofancestor: np.ndarray | None = None,
 ) -> int:
   """Returns the maximum number of non-zeros for a single contact constraint.
 
   Args:
     mjm: The model containing kinematic and dynamic information (host).
     nxn_pair: The result of `_nxn_pairid_contact`, if the caller already has it.
-    body_isdofancestor: The result of `_body_isdofancestor`, if the caller already has it.
   """
-  # a rigid contact row spans the dofs that move either body of a geom pair that can collide
-  geom1, geom2, nxn_pairid_contact = nxn_pair or _nxn_pairid_contact(mjm)
-  contact = nxn_pairid_contact > -2
-  weld = np.unique(mjm.body_weldid)
-  index = np.zeros(mjm.nbody, dtype=int)
-  index[weld] = np.arange(weld.size)
-  if body_isdofancestor is None:
-    body_isdofancestor = _body_isdofancestor(mjm)
-  moves = body_isdofancestor[weld].astype(np.float32)
-  ndof = moves.sum(axis=1)
-  union = ndof[:, None] + ndof[None, :] - moves @ moves.T
-  body1 = index[mjm.body_weldid[mjm.geom_bodyid[geom1[contact]]]]
-  body2 = index[mjm.body_weldid[mjm.geom_bodyid[geom2[contact]]]]
-  max_contact_nnz = int(union[body1, body2].max(initial=0))
+  max_contact_nnz = _rigid_contact_width(mjm, nxn_pair)
 
   if mjm.nflex == 0:
     return max_contact_nnz
@@ -3422,20 +3473,17 @@ def _efc_rownnz(mjm: mujoco.MjModel) -> list[tuple[int, int]]:
   return rows
 
 
-def _max_efc_J_rownnz(
-  mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray, np.ndarray], body_isdofancestor: np.ndarray
-) -> int:
+def _max_efc_J_rownnz(mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray, np.ndarray]) -> int:
   """Returns an upper bound on the number of non-zeros in one constraint Jacobian row.
 
   Args:
     mjm: The model containing kinematic and dynamic information (host).
     nxn_pair: The result of `_nxn_pairid_contact`.
-    body_isdofancestor: The result of `_body_isdofancestor`.
   """
   if mjm.nflex:
     # the flex contact estimate samples one cell of an interpolated flex, so it is not a bound
     return mjm.nv
-  rownnz = max([1, _calculate_max_contact_nnz(mjm, nxn_pair, body_isdofancestor)] + [nnz for _, nnz in _efc_rownnz(mjm)])
+  rownnz = max([1, _calculate_max_contact_nnz(mjm, nxn_pair)] + [nnz for _, nnz in _efc_rownnz(mjm)])
   if mjm.ntendon:
     # frictionloss can be set on any tendon after construction
     rownnz = max(rownnz, int(mjm.ten_J_rownnz.max()))
