@@ -1,0 +1,161 @@
+{
+  "mug": {
+    "rays": 16384,
+    "equal_depth_ties": 1,
+    "changed_normals": 0
+  },
+  "aloha": {
+    "rays": 65536,
+    "equal_depth_ties": 2133,
+    "changed_normals": 1
+  },
+  "(13, 19, 0, 1)": {
+    "rays": 65536,
+    "equal_depth_ties": 0,
+    "changed_normals": 0
+  },
+  "(65, 257, 0, 1)": {
+    "rays": 65536,
+    "equal_depth_ties": 0,
+    "changed_normals": 0
+  },
+  "(137, 249, 35, 3)": {
+    "rays": 65536,
+    "equal_depth_ties": 0,
+    "changed_normals": 0
+  },
+  "(5, 512, 0, 2)": {
+    "rays": 65536,
+    "equal_depth_ties": 0,
+    "changed_normals": 0
+  },
+  "(512, 4, 0, 10)": {
+    "rays": 65536,
+    "equal_depth_ties": 0,
+    "changed_normals": 0
+  },
+  "(256, 256, 0, 1)": {
+    "rays": 65536,
+    "equal_depth_ties": 0,
+    "changed_normals": 0
+  },
+  "mesh_replay": {
+    "poses": 3726,
+    "contacts": 11178,
+    "max_error": 0.0
+  },
+  "torus": {
+    "qpos": 0.0,
+    "qvel": 0.0,
+    "qacc": 0.0,
+    "qfrc_constraint": 0.0,
+    "qfrc_actuator": 0.0,
+    "nacon": 0.0,
+    "nefc": 0.0,
+    "dist": 0.0,
+    "frame": 0.0,
+    "pos": 0.0
+  },
+  "torus-die": {
+    "qpos": 0.0,
+    "qvel": 0.0,
+    "qacc": 0.0,
+    "qfrc_constraint": 0.0,
+    "qfrc_actuator": 0.0,
+    "nacon": 0.0,
+    "nefc": 0.0,
+    "dist": 0.0,
+    "frame": 0.0,
+    "pos": 0.0
+  },
+  "gripper-64": {
+    "qpos": 0.0,
+    "qvel": 0.0,
+    "qacc": 0.0,
+    "qfrc_constraint": 0.0,
+    "qfrc_actuator": 0.0,
+    "nacon": 0.0,
+    "nefc": 0.0
+  },
+  "wedge": {
+    "placements": 32768,
+    "penetration_threshold": 1e-05,
+    "base_false_overlaps": 0,
+    "patch_false_overlaps": 0,
+    "penetrating": 26401,
+    "changed": 6624,
+    "closer": 6624,
+    "base_missed": 6624,
+    "patch_missed": 0,
+    "base_depth_errors": 6624,
+    "patch_depth_errors": 0,
+    "max_abs_depth_error": 4.7080612838867886e-08
+  },
+  "box_grid": {
+    "placements": 3458,
+    "penetration_threshold": 1e-05,
+    "base_false_overlaps": 0,
+    "patch_false_overlaps": 0,
+    "penetrating": 3457,
+    "changed": 416,
+    "closer": 416,
+    "base_missed": 416,
+    "patch_missed": 0,
+    "base_depth_errors": 416,
+    "patch_depth_errors": 0,
+    "max_abs_depth_error": 2.5570392608864623e-08
+  },
+  "mixed": {
+    "placements": 81920,
+    "penetration_threshold": 1e-05,
+    "base_false_overlaps": 0,
+    "patch_false_overlaps": 0,
+    "penetrating": 40858,
+    "changed": 420,
+    "closer": 420,
+    "base_missed": 100,
+    "patch_missed": 0,
+    "base_depth_errors": 4928,
+    "patch_depth_errors": 4828,
+    "max_abs_depth_error": 0.006413292317253488
+  },
+  "extended": {
+    "placements": 262144,
+    "penetration_threshold": 1e-05,
+    "base_false_overlaps": 0,
+    "patch_false_overlaps": 0,
+    "penetrating": 163402,
+    "changed": 1155,
+    "closer": 1155,
+    "base_missed": 398,
+    "patch_missed": 0,
+    "base_depth_errors": 18468,
+    "patch_depth_errors": 18071,
+    "max_abs_depth_error": 0.0023965924479668055
+  },
+  "near_contact": {
+    "placements": 262144,
+    "penetration_threshold": 1e-06,
+    "base_false_overlaps": 0,
+    "patch_false_overlaps": 0,
+    "penetrating": 86583,
+    "changed": 1444,
+    "closer": 1444,
+    "base_missed": 1443,
+    "patch_missed": 4,
+    "base_depth_errors": 10,
+    "patch_depth_errors": 4,
+    "max_abs_depth_error": 3.672484832989431e-05
+  },
+  "optix": {
+    "renders": 8,
+    "base_retained": [
+      8,
+      8
+    ],
+    "patch_retained": [
+      0,
+      0
+    ]
+  }
+}

@@ -5,6 +5,8 @@
 
 # MuJoCo Warp (MJWarp)
 
+[GPU timings, correctness checks and reproduction steps for this fork](PERFORMANCE.md)
+
 MJWarp is a GPU-accelerated version of the [MuJoCo](https://github.com/google-deepmind/mujoco) physics simulator, designed for NVIDIA hardware. MJWarp delivers high-throughput, accurate simulation for robotics research.
 
 MJWarp is maintained by [Google DeepMind](https://deepmind.google/) and [NVIDIA](https://www.nvidia.com/) as part of the [Newton](https://github.com/newton-physics/newton) project.
