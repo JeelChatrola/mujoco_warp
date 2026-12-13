@@ -615,40 +615,83 @@ def ray_hfield(
   if x >= 0:
     normal_local = wp.transpose(mat) @ normal_base
 
-  # check triangles within bounds
-  for r in range(rmin, rmax):
-    for c in range(cmin, cmax):
-      # first triangle
-      v0 = wp.vec3(
-        dx * float(c) - size[0],
-        dy * float(r) - size[1],
-        hfield_data[adr + r * ncol + c] * size[2],
-      )
-      v1 = wp.vec3(
-        dx * float(c + 1) - size[0],
-        dy * float(r) - size[1],
-        hfield_data[adr + r * ncol + (c + 1)] * size[2],
-      )
-      v2 = wp.vec3(
-        dx * float(c + 1) - size[0],
-        dy * float(r + 1) - size[1],
-        hfield_data[adr + (r + 1) * ncol + (c + 1)] * size[2],
-      )
-      sol, normal_tri = _ray_triangle(v0, v1, v2, lpnt, lvec, b0, b1)
-      if sol >= 0.0 and (x < 0.0 or sol < x):
-        x = sol
-        normal_local = normal_tri
+  # Sweep the longest axis in grid space, clipping the ray to each strip of cells.
+  along_x = wp.abs(lvec[0]) * dy >= wp.abs(lvec[1]) * dx
+  first = cmin if along_x else rmin
+  last = cmax if along_x else rmax
+  lo = rmin if along_x else cmin
+  hi = rmax if along_x else cmax
+  spacing = dx if along_x else dy
+  extent = size[0] if along_x else size[1]
+  origin = lpnt[0] if along_x else lpnt[1]
+  direction = lvec[0] if along_x else lvec[1]
+  other_origin = lpnt[1] if along_x else lpnt[0]
+  other_dir = lvec[1] if along_x else lvec[0]
+  other_extent = size[1] if along_x else size[0]
+  other_inv = 1.0 / (dy if along_x else dx)
 
-      # second triangle
-      v0 = wp.vec3(dx * float(c) - size[0], dy * float(r) - size[1], hfield_data[adr + r * ncol + c] * size[2])
-      v1 = wp.vec3(
-        dx * float(c + 1) - size[0], dy * float(r + 1) - size[1], hfield_data[adr + (r + 1) * ncol + (c + 1)] * size[2]
-      )
-      v2 = wp.vec3(dx * float(c) - size[0], dy * float(r + 1) - size[1], hfield_data[adr + (r + 1) * ncol + c] * size[2])
+  # Expand in position space before dividing, so boundary hits survive float32 rounding.
+  pad = 1.0e-6 * (wp.max(wp.abs(lpnt)) + wp.max(wp.vec3(size[0], size[1], size[2]))) + MJ_MINVAL
+  sweep = last - first > 3 and wp.abs(direction) > MJ_MINVAL
+  inv = 1.0 / direction if sweep else 0.0
+  best_cell = int(-1)
+  for step in range(last - first):
+    i = first + step if direction >= 0.0 else last - 1 - step
+    jmin = lo
+    jmax = hi
+    zmin = -wp.inf
+    zmax = wp.inf
+    if sweep:
+      t0 = (spacing * float(i) - extent - origin - pad) * inv
+      t1 = (spacing * float(i + 1) - extent - origin + pad) * inv
+      tnear = wp.max(0.0, wp.min(t0, t1))
+      tfar = wp.max(t0, t1)
+      if x >= 0.0 and tnear > x * 1.0001 + MJ_MINVAL:
+        break
+      if tfar < 0.0:
+        continue
+
+      a = other_origin + tnear * other_dir
+      b = other_origin + tfar * other_dir
+      jmin = int(wp.clamp(wp.floor((wp.min(a, b) - pad + other_extent) * other_inv), float(lo), float(hi)))
+      jmax = int(wp.clamp(wp.floor((wp.max(a, b) + pad + other_extent) * other_inv) + 1.0, float(lo), float(hi)))
+      za = lpnt[2] + tnear * lvec[2]
+      zb = lpnt[2] + tfar * lvec[2]
+      zmin = wp.min(za, zb) - pad
+      zmax = wp.max(za, zb) + pad
+
+    for j in range(jmin, jmax):
+      r = j if along_x else i
+      c = i if along_x else j
+      cell = r * ncol + c
+      base = adr + cell
+      h00 = hfield_data[base] * size[2]
+      h01 = hfield_data[base + 1] * size[2]
+      h10 = hfield_data[base + ncol] * size[2]
+      h11 = hfield_data[base + ncol + 1] * size[2]
+      if zmin > wp.max(wp.max(h00, h01), wp.max(h10, h11)) or zmax < wp.min(wp.min(h00, h01), wp.min(h10, h11)):
+        continue
+
+      # Keep row-major tie breaking on shared edges and give the base priority on ties.
+      x0 = dx * float(c) - size[0]
+      x1 = dx * float(c + 1) - size[0]
+      y0 = dy * float(r) - size[1]
+      y1 = dy * float(r + 1) - size[1]
+      v0 = wp.vec3(x0, y0, h00)
+      v1 = wp.vec3(x1, y0, h01)
+      v2 = wp.vec3(x1, y1, h11)
+      v3 = wp.vec3(x0, y1, h10)
       sol, normal_tri = _ray_triangle(v0, v1, v2, lpnt, lvec, b0, b1)
-      if sol >= 0.0 and (x < 0.0 or sol < x):
+      if sol >= 0.0 and (x < 0.0 or sol < x or (sol == x and cell < best_cell)):
         x = sol
         normal_local = normal_tri
+        best_cell = cell
+
+      sol, normal_tri = _ray_triangle(v0, v2, v3, lpnt, lvec, b0, b1)
+      if sol >= 0.0 and (x < 0.0 or sol < x or (sol == x and cell < best_cell)):
+        x = sol
+        normal_local = normal_tri
+        best_cell = cell
 
   # check viable sides of top box
   for i in range(4):

@@ -432,6 +432,57 @@ class RayTest(parameterized.TestCase):
       _assert_eq(geomid.numpy()[0, 0], mj_geomid[0], f"degenerate geomid ({bad_nrow}, {bad_ncol})")
       _assert_eq(normal.numpy()[0, 0], mj_normal, f"degenerate normal ({bad_nrow}, {bad_ncol})")
 
+  @parameterized.parameters(1, 2)
+  def test_ray_hfield_oblique(self, nworld):
+    """Oblique rays can cross many cells on either axis of a non-square height field."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <asset><hfield name="h" nrow="19" ncol="37" size="2 1 .5 .1"/></asset>
+          <worldbody><geom type="hfield" hfield="h"/></worldbody>
+        </mujoco>
+      """,
+      nworld=nworld,
+    )
+    heights = np.random.default_rng(42).uniform(0.1, 0.9, mjm.nhfielddata).astype(np.float32)
+    mjm.hfield_data[:] = heights
+    m.hfield_data.assign(heights)
+    origins = np.array(
+      [[-1.8, -0.65, 0.53], [1.7, 0.8, 0.56], [0.1, -0.9, 0.47], [0.12, 0.95, 0.52], [0.021, 0.2, 0.6]], dtype=np.float32
+    )
+    directions = np.array([[3, 0.8, -0.46], [-3, -1.4, -0.52], [0.21, 1, -0.3], [0, -1.8, -0.45], [0, 0, -2]], dtype=np.float32)
+    origins = np.tile(origins, (nworld, 1, 1))
+    origins[1:, :, 0] += 0.031
+    directions = np.tile(directions, (nworld, 1, 1))
+    nray = origins.shape[1]
+    dist = wp.full((nworld, nray), wp.inf, dtype=float)
+    geomid = wp.full((nworld, nray), -1, dtype=int)
+    normal = wp.full((nworld, nray), wp.vec3(wp.inf), dtype=wp.vec3)
+    mjw.rays(
+      m,
+      d,
+      wp.array(origins, dtype=wp.vec3),
+      wp.array(directions, dtype=wp.vec3),
+      vec6(-1, -1, -1, -1, -1, -1),
+      True,
+      wp.full(nray, -1, dtype=int),
+      dist,
+      geomid,
+      normal,
+    )
+    dist_np, id_np, normal_np = dist.numpy(), geomid.numpy(), normal.numpy()
+    for worldid in range(nworld):
+      for i in range(nray):
+        geom = np.empty(1, dtype=np.int32)
+        n = np.empty(3, dtype=np.float64)
+        t = mujoco.mj_ray(mjm, mjd, origins[worldid, i], directions[worldid, i], None, 1, -1, geom, n)
+        self.assertEqual(id_np[worldid, i], geom[0])
+        self.assertGreater(t, 0.0)
+        np.testing.assert_allclose(dist_np[worldid, i], t, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(normal_np[worldid, i], n, atol=1e-5, rtol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.array_equal(dist_np[0], dist_np[1]))
+
   def test_ray_hfield_bvh_sides_and_base(self):
     """Tests BVH ray<>hfield hits the prism side walls and base like MuJoCo."""
     mjm, mjd, m, d = test_data.fixture(
