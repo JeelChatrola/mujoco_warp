@@ -2649,7 +2649,11 @@ def _cfrc_ext_contact(deterministic: bool = False):
     if contactid >= nacon_in[0]:
       return
 
+    # mj_rnePostConstraint skips excluded contacts and those involving a flex.
+    # A flex side has a negative geom ID.
     geom = contact_geom_in[contactid]
+    if geom[0] < 0 or geom[1] < 0 or contact_efc_address_in[contactid, 0] < 0:
+      return
     id1 = geom_bodyid[geom[0]]
     id2 = geom_bodyid[geom[1]]
 
