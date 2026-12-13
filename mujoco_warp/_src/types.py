@@ -1717,6 +1717,8 @@ class Model:
     wrap_type: wrap object type (WrapType)                   (nwrap,)
     wrap_objid: object id: geom, site, joint                 (nwrap,)
     wrap_prm: divisor, coef, site id, hinge winding in qpos0 (*, nwrap)
+    jnt_actuatorlist: offsets and actuator ids for multiply driven joints, empty if none
+    tendon_actuatorlist: offsets and actuator ids for multiply driven tendons, empty if none
     actuator_trntype: transmission type (TrnType)            (nactuator,)
     actuator_dyntype: dynamics type (DynType)                (nactuator,)
     actuator_gaintype: gain type (GainType)                  (nactuator,)
@@ -2399,6 +2401,8 @@ class Model:
   wrap_type: array("nwrap", int)
   wrap_objid: array("nwrap", int)
   wrap_prm: array("*", "nwrap", float)
+  jnt_actuatorlist: array("njnt_actuatorlist", int)
+  tendon_actuatorlist: array("ntendon_actuatorlist", int)
   actuator_trntype: array("nactuator", int)
   actuator_dyntype: array("nactuator", int)
   actuator_gaintype: array("nactuator", int)

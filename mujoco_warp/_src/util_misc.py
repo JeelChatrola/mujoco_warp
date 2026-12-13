@@ -25,9 +25,7 @@ from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import CtrlInput
 from mujoco_warp._src.types import GeomType
-from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import TendonType
-from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import vec10
 from mujoco_warp._src.types import vec12
@@ -1591,42 +1589,21 @@ def poly_potential(linear: float, poly: wp.vec2, x: float, flg_odd: int) -> floa
 
 
 @wp.func
-def _actuator_target(
-  # Model:
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  # In:
-  objtype: int,
-  objid: int,
-  actuatorid: int,
-) -> bool:
-  """Returns whether an actuator's transmission target is a given joint or tendon."""
-  if actuator_trnid[actuatorid][0] != objid:
-    return False
-  trntype = actuator_trntype[actuatorid]
-  if objtype == ObjType.JOINT:
-    return trntype == TrnType.JOINT or trntype == TrnType.JOINTINPARENT
-  return trntype == TrnType.TENDON
-
-
-@wp.func
 def actuator_target_damping(
   # Model:
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
   actuator_damping: wp.array2d[float],
   actuator_dampingpoly: wp.array2d[wp.vec2],
   actuator_gear: wp.array2d[wp.spatial_vector],
   # In:
+  actuatorlist: wp.array[int],
   worldid: int,
-  objtype: int,
   objid: int,
   actuatorid: int,
 ) -> Tuple[float, wp.vec2]:
   """Returns actuator damping and high-order damping contributions to a joint or tendon.
 
   Contributions are scaled by gear^2. actuatorid is jnt_actuatorid or tendon_actuatorid of objid:
-  -1: no actuator, >= 0: single actuator, < -1: scan all actuators.
+  -1: no actuator, >= 0: single actuator, < -1: use the packed row for objid.
   """
   damping = float(0.0)
   dpoly = wp.vec2(0.0)
@@ -1637,11 +1614,10 @@ def actuator_target_damping(
     damping = actuator_damping[worldid % actuator_damping.shape[0], actuatorid] * gear * gear
     dpoly = actuator_dampingpoly[worldid % actuator_dampingpoly.shape[0], actuatorid] * gear * gear
 
-  # scan all actuators for contributions
+  # multiple actuators in the same order as the original transmissions
   elif actuatorid < -1:
-    for k in range(actuator_trntype.shape[0]):
-      if not _actuator_target(actuator_trntype, actuator_trnid, objtype, objid, k):
-        continue
+    for i in range(actuatorlist[objid], actuatorlist[objid + 1]):
+      k = actuatorlist[i]
       gear = actuator_gear[worldid % actuator_gear.shape[0], k][0]
       damping += actuator_damping[worldid % actuator_damping.shape[0], k] * gear * gear
       dpoly += actuator_dampingpoly[worldid % actuator_dampingpoly.shape[0], k] * gear * gear
@@ -1652,20 +1628,18 @@ def actuator_target_damping(
 @wp.func
 def actuator_target_armature(
   # Model:
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
   actuator_armature: wp.array2d[float],
   actuator_gear: wp.array2d[wp.spatial_vector],
   # In:
+  actuatorlist: wp.array[int],
   worldid: int,
-  objtype: int,
   objid: int,
   actuatorid: int,
 ) -> float:
   """Returns actuator armature contribution to a joint or tendon.
 
   Contributions are scaled by gear^2. actuatorid is jnt_actuatorid or tendon_actuatorid of objid:
-  -1: no actuator, >= 0: single actuator, < -1: scan all actuators.
+  -1: no actuator, >= 0: single actuator, < -1: use the packed row for objid.
   """
   armature = float(0.0)
 
@@ -1674,11 +1648,10 @@ def actuator_target_armature(
     gear = actuator_gear[worldid % actuator_gear.shape[0], actuatorid][0]
     armature = actuator_armature[worldid % actuator_armature.shape[0], actuatorid] * gear * gear
 
-  # scan all actuators for contributions
+  # multiple actuators in the same order as the original transmissions
   elif actuatorid < -1:
-    for k in range(actuator_trntype.shape[0]):
-      if not _actuator_target(actuator_trntype, actuator_trnid, objtype, objid, k):
-        continue
+    for i in range(actuatorlist[objid], actuatorlist[objid + 1]):
+      k = actuatorlist[i]
       gear = actuator_gear[worldid % actuator_gear.shape[0], k][0]
       armature += actuator_armature[worldid % actuator_armature.shape[0], k] * gear * gear
 
@@ -1692,8 +1665,7 @@ def dof_damping_total(
   dof_jntid: wp.array[int],
   dof_damping: wp.array2d[float],
   dof_dampingpoly: wp.array2d[wp.vec2],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
+  jnt_actuatorlist: wp.array[int],
   actuator_damping: wp.array2d[float],
   actuator_dampingpoly: wp.array2d[wp.vec2],
   actuator_gear: wp.array2d[wp.spatial_vector],
@@ -1704,13 +1676,11 @@ def dof_damping_total(
   """Returns dof damping and high-order damping, including actuator contributions."""
   jntid = dof_jntid[dofid]
   damping, dpoly = actuator_target_damping(
-    actuator_trntype,
-    actuator_trnid,
     actuator_damping,
     actuator_dampingpoly,
     actuator_gear,
+    jnt_actuatorlist,
     worldid,
-    ObjType.JOINT,
     jntid,
     jnt_actuatorid[jntid],
   )
@@ -1725,8 +1695,7 @@ def tendon_damping_total(
   tendon_actuatorid: wp.array[int],
   tendon_damping: wp.array2d[float],
   tendon_dampingpoly: wp.array2d[wp.vec2],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
+  tendon_actuatorlist: wp.array[int],
   actuator_damping: wp.array2d[float],
   actuator_dampingpoly: wp.array2d[wp.vec2],
   actuator_gear: wp.array2d[wp.spatial_vector],
@@ -1736,13 +1705,11 @@ def tendon_damping_total(
 ) -> Tuple[float, wp.vec2]:
   """Returns tendon damping and high-order damping, including actuator contributions."""
   damping, dpoly = actuator_target_damping(
-    actuator_trntype,
-    actuator_trnid,
     actuator_damping,
     actuator_dampingpoly,
     actuator_gear,
+    tendon_actuatorlist,
     worldid,
-    ObjType.TENDON,
     tenid,
     tendon_actuatorid[tenid],
   )
@@ -1838,8 +1805,7 @@ def dof_armature_total(
   jnt_actuatorid: wp.array[int],
   dof_jntid: wp.array[int],
   dof_armature: wp.array2d[float],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
+  jnt_actuatorlist: wp.array[int],
   actuator_armature: wp.array2d[float],
   actuator_gear: wp.array2d[wp.spatial_vector],
   # In:
@@ -1848,9 +1814,7 @@ def dof_armature_total(
 ) -> float:
   """Returns dof armature, including actuator contributions."""
   jntid = dof_jntid[dofid]
-  armature = actuator_target_armature(
-    actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, worldid, ObjType.JOINT, jntid, jnt_actuatorid[jntid]
-  )
+  armature = actuator_target_armature(actuator_armature, actuator_gear, jnt_actuatorlist, worldid, jntid, jnt_actuatorid[jntid])
   return dof_armature[worldid % dof_armature.shape[0], dofid] + armature
 
 
@@ -1859,8 +1823,7 @@ def tendon_armature_total(
   # Model:
   tendon_actuatorid: wp.array[int],
   tendon_armature: wp.array2d[float],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
+  tendon_actuatorlist: wp.array[int],
   actuator_armature: wp.array2d[float],
   actuator_gear: wp.array2d[wp.spatial_vector],
   # In:
@@ -1869,6 +1832,6 @@ def tendon_armature_total(
 ) -> float:
   """Returns tendon armature, including actuator contributions."""
   armature = actuator_target_armature(
-    actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, worldid, ObjType.TENDON, tenid, tendon_actuatorid[tenid]
+    actuator_armature, actuator_gear, tendon_actuatorlist, worldid, tenid, tendon_actuatorid[tenid]
   )
   return tendon_armature[worldid % tendon_armature.shape[0], tenid] + armature

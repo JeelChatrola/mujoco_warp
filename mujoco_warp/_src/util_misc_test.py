@@ -481,6 +481,7 @@ _TENDON_ACTUATORS = """
 def _actuator_damping_armature(xml: str, objtype: int, objid: int) -> Tuple[float, np.ndarray, float]:
   mjm = mujoco.MjModel.from_xml_string(xml)
   m = mjw.put_model(mjm)
+  actuatorlist = m.jnt_actuatorlist if objtype == ObjType.JOINT else m.tendon_actuatorlist
   actuatorid = mjm.jnt_actuatorid[objid] if objtype == ObjType.JOINT else mjm.tendon_actuatorid[objid]
   damping = wp.empty(1, dtype=float)
   dpoly = wp.empty(1, dtype=wp.vec2)
@@ -489,14 +490,12 @@ def _actuator_damping_armature(xml: str, objtype: int, objid: int) -> Tuple[floa
   @wp.kernel(module="unique", enable_backward=False)
   def actuator_damping_armature(
     # Model:
-    actuator_trntype: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
     actuator_armature: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
     # In:
-    objtype: int,
+    actuatorlist: wp.array[int],
     objid: int,
     actuatorid: int,
     # Out:
@@ -505,25 +504,21 @@ def _actuator_damping_armature(xml: str, objtype: int, objid: int) -> Tuple[floa
     armature_out: wp.array[float],
   ):
     damping, dpoly = util_misc.actuator_target_damping(
-      actuator_trntype, actuator_trnid, actuator_damping, actuator_dampingpoly, actuator_gear, 0, objtype, objid, actuatorid
+      actuator_damping, actuator_dampingpoly, actuator_gear, actuatorlist, 0, objid, actuatorid
     )
     damping_out[0] = damping
     dpoly_out[0] = dpoly
-    armature_out[0] = util_misc.actuator_target_armature(
-      actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, 0, objtype, objid, actuatorid
-    )
+    armature_out[0] = util_misc.actuator_target_armature(actuator_armature, actuator_gear, actuatorlist, 0, objid, actuatorid)
 
   wp.launch(
     actuator_damping_armature,
     dim=(1,),
     inputs=[
-      m.actuator_trntype,
-      m.actuator_trnid,
       m.actuator_damping,
       m.actuator_dampingpoly,
       m.actuator_armature,
       m.actuator_gear,
-      int(objtype),
+      actuatorlist,
       int(objid),
       int(actuatorid),
     ],
