@@ -4407,15 +4407,20 @@ def transmission(m: Model, d: Data):
       outputs=[d.actuator_moment, ncon],
     )
 
-    # One thread per short row or one block per wide row.
-    block_dim = 64 if m.nv <= 256 else 128
-    wp.launch(
-      _transmission_body_moment_scale,
-      dim=(d.nworld, m.nacttrnbody, 1 if m.nv <= BODY_MOMENT_SERIAL else block_dim),
-      inputs=[m.nv, m.actuator_trntype_body_adr, d.moment_rowadr, ncon],
-      outputs=[d.moment_rownnz, d.moment_colind, d.actuator_moment],
-      block_dim=block_dim,
-    )
+    # One thread per short row or one block per wide row. Let launch_tiled choose
+    # the effective number of lanes on CPU, where blocks can have just one lane.
+    inputs = [m.nv, m.actuator_trntype_body_adr, d.moment_rowadr, ncon]
+    outputs = [d.moment_rownnz, d.moment_colind, d.actuator_moment]
+    if m.nv <= BODY_MOMENT_SERIAL:
+      wp.launch(_transmission_body_moment_scale, dim=(d.nworld, m.nacttrnbody, 1), inputs=inputs, outputs=outputs, block_dim=64)
+    else:
+      wp.launch_tiled(
+        _transmission_body_moment_scale,
+        dim=(d.nworld, m.nacttrnbody),
+        inputs=inputs,
+        outputs=outputs,
+        block_dim=64 if m.nv <= 256 else 128,
+      )
 
 
 @wp.func
