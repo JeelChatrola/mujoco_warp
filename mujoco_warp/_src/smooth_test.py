@@ -1246,6 +1246,45 @@ class SmoothTest(parameterized.TestCase):
     expected = 20.0 if disablebit == DisableBit.SPRING else 10.0
     np.testing.assert_allclose(frc_disabled, expected, atol=1e-4)
 
+  @parameterized.product(nworld=(1, 2), deterministic=(False, True))
+  def test_rne_postconstraint_flex_contact(self, nworld, deterministic):
+    """A flex contact's missing geom must not apply a wrench to the last rigid body."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom size=".2"/>
+          <body pos="3 0 1"><freejoint/><geom size=".04"/></body>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".11 .11 .1" pos="0 0 .19" dim="2" radius=".015" mass=".09">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=64,
+      njmax=256,
+    )
+    self.assertGreater(mjd.ncon, 0)
+    self.assertTrue(np.any(mjd.contact.geom < 0))
+    self.assertGreater(np.linalg.norm(mjd.efc_force), 0.0)
+    m.opt.deterministic = deterministic
+    refs = [mjd]
+    if nworld == 2:
+      moved = mujoco.MjData(mjm)
+      moved.xfrc_applied[1, 0] = 1.5
+      mujoco.mj_forward(mjm, moved)
+      refs.append(moved)
+      d.xfrc_applied.assign(np.stack([r.xfrc_applied for r in refs]).astype(np.float32))
+    for ref in refs:
+      mujoco.mj_rnePostConstraint(mjm, ref)
+    d.cfrc_ext.fill_(wp.inf)
+    mjw.rne_postconstraint(m, d)
+    actual = d.cfrc_ext.numpy()
+    np.testing.assert_allclose(actual, np.stack([r.cfrc_ext for r in refs]), rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.array_equal(actual[0], actual[1]))
+
   def test_rne_postconstraint_external_forces(self):
     """Tests that forces not transmitted through joints are external."""
     xml = """
