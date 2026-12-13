@@ -118,6 +118,51 @@ def _rays(scene, out, baseline):
     return dict(rays=2 * n, equal_depth_ties=int(changed.sum()), changed_normals=int(different_normal.sum()))
 
 
+def _mesh_replay(out, baseline):
+  """Exercise two poses where inlining traversal changed contact depths on the RTX 5070 Ti."""
+  poses = np.array(
+    [
+      [0.19548057, 0.037190814, 0.44144997, 0.72100943, 0.6688595, 0.09568817, -0.15367578],
+      [0.19548059, 0.03719081, 0.44144997, 0.72100943, 0.6688595, 0.09568817, -0.1536758],
+    ],
+    dtype=np.float32,
+  )
+  # Perturb every component by up to one unit in the last place, including both unmodified poses.
+  offsets = np.array(list(itertools.product((-1, 0, 1), repeat=7)), dtype=np.float32)
+  positions = poses[:, None] + np.spacing(poses[:, None]) * offsets
+  positions = np.unique(positions.reshape(-1, 7), axis=0)
+  model = mujoco.MjModel.from_xml_path(str(scene_path("torus", out)))
+  m = mjw.put_model(model)
+  d = mjw.make_data(model, nworld=len(positions), nconmax=32, njmax=128)
+  d.qpos.assign(positions)
+
+  def contacts():
+    mjw.fwd_kinematics(m, d)
+    mjw.collision(m, d)
+    if d.overflow.numpy().any():
+      raise RuntimeError("Overflow in mesh contact replay")
+    n = int(d.nacon.numpy()[0])
+    ids = d.contact.worldid.numpy()[:n]
+    if len(np.unique(ids)) != len(positions):
+      raise RuntimeError("Missing contacts in mesh replay")
+    dist = d.contact.dist.numpy()[:n]
+    pos = d.contact.pos.numpy()[:n]
+    frame = d.contact.frame.numpy()[:n].reshape(n, 9)
+    return np.column_stack([ids, dist, pos, frame])[np.lexsort((pos[:, 0], dist, ids))]
+
+  current = contacts()
+  target = out / "mesh-replay.npy"
+  if baseline:
+    np.save(target, current)
+    return
+  m.mesh_bvhadr.fill_(-1)
+  np.testing.assert_array_equal(current, contacts())
+  reference = np.load(target)
+  np.testing.assert_array_equal(current[:, 0], reference[:, 0])
+  np.testing.assert_allclose(current[:, 1:], reference[:, 1:], atol=1e-5, rtol=0)
+  return dict(poses=len(positions), contacts=len(current), max_error=float(np.max(np.abs(current - reference))))
+
+
 def _rollout(path, gripper, flat=False):
   model = mujoco.MjModel.from_xml_path(str(path))
   host = mujoco.MjData(model)
@@ -127,7 +172,7 @@ def _rollout(path, gripper, flat=False):
   m.opt.deterministic = mjw.DeterminismType.ALL
   if flat:
     m.mesh_bvhadr.fill_(-1)
-  worlds, steps, contacts, rows = (2, 16, 128, 256) if gripper else (1, 20, 32, 128)
+  worlds, steps, contacts, rows = (2, 16, 128, 256) if gripper else (1, 128, 32, 128)
   d = mjw.put_data(model, host, nworld=worlds, nconmax=contacts, njmax=rows)
   with wp.ScopedCapture() as graph:
     mjw.step(m, d)
@@ -367,6 +412,7 @@ def main():
   report = {}
   for name in ("mug", "aloha", *TERRAINS):
     report[str(name)] = _rays(name, args.output, args.baseline)
+  report["mesh_replay"] = _mesh_replay(args.output, args.baseline)
   for name in ("torus", "torus-die", "gripper-64"):
     report[name] = _determinism(name, args.output, args.baseline)
   for name in ("wedge", "box_grid", "mixed", "extended", "near_contact"):
