@@ -384,7 +384,12 @@ def _adj_safe_sqrt(x: float, adj_ret: float):
 @wp.func
 def upper_tri_index(n: int, i: int, j: int) -> int:
   """Returns index of a_ij = a_ji in upper triangular matrix (excluding diagonal)."""
-  return (i * (2 * n - i - 3)) // 2 + j - 1
+  # The product before division can overflow int32 even for valid indices.
+  # One factor is always even. Halve it before multiplying.
+  width = 2 * n - i - 3
+  if i & 1:
+    return i * (width >> 1) + j - 1
+  return (i >> 1) * width + j - 1
 
 
 def upper_trid_index(n: int, i: int, j: int) -> int:

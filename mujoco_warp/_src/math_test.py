@@ -31,6 +31,18 @@ from mujoco_warp._src.math import upper_trid_index
 
 
 @wp.kernel(enable_backward=False)
+def _upper_tri_index(
+  # In:
+  indices_in: wp.array[wp.vec3i],
+  # Out:
+  address_out: wp.array[int],
+):
+  i = wp.tid()
+  pair = indices_in[i]
+  address_out[i] = upper_tri_index(pair[0], pair[1], pair[2])
+
+
+@wp.kernel(enable_backward=False)
 def _lu_solve_6x6_kernel(
   # In:
   A_in: wp.array2d[float],
@@ -230,6 +242,15 @@ class ClosestSegmentSegmentPointsTest(absltest.TestCase):
       for j in range(i + 1, 10):
         arr.append(upper_tri_index(10, i, j))
     self.assertEqual(arr, list(range(0, 45)))
+
+  def test_upper_tri_index_large(self):
+    """Exercise device integer arithmetic without allocating the pair table."""
+    indices = [(n, n - k, n - 1) for n in (46342, 46343, 65535, 65536) for k in (2, 3, 4)]
+    pairs = wp.array(indices, dtype=wp.vec3i)
+    address = wp.empty(len(indices), dtype=int)
+    wp.launch(_upper_tri_index, dim=len(indices), inputs=[pairs], outputs=[address])
+    expected = [n * (n - 1) // 2 - (n - i) * (n - i - 1) // 2 + j - i - 1 for n, i, j in indices]
+    np.testing.assert_array_equal(address.numpy(), expected)
 
   def test_upper_trid_index1(self):
     """Tests upper_trid_index with size 1."""
