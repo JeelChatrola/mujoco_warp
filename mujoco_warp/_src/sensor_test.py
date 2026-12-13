@@ -398,6 +398,63 @@ class SensorTest(parameterized.TestCase):
       _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
   @parameterized.parameters(1, 2)
+  def test_camera_box_occlusion(self, nworld):
+    """A partly visible side box, an invisible foreground and mixed sensor projections."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"><flag contact="disable"/></option>
+        <asset><material name="clear" rgba="1 1 1 0"/></asset>
+        <worldbody>
+          <geom type="box" pos="0 0 1" size=".8 .8 .05" material="clear"/>
+          <replicate count="65" offset="0 0 -.03">
+            <geom type="box" size=".9 .7 .04"/>
+          </replicate>
+          <geom type="box" pos="1.1 0 -.2" size=".22 .42 .11" euler="10 0 15"/>
+          <body pos="0 0 2">
+            <joint type="slide" axis="1 0 0"/>
+            <geom type="box" pos="0 0 -.5" size="1 1 .01"/>
+            <camera name="eye" resolution="53 43" fovy="57"/>
+            <site name="probe" euler="180 0 0"/>
+            <camera name="ortho" projection="orthographic" resolution="37 29" fovy="2.3"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <rangefinder camera="eye" data="dist normal"/>
+          <rangefinder site="probe"/>
+          <rangefinder camera="ortho" data="dist"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"geom_size": nworld},
+    )
+    self.assertTrue(m.rangefinder_occlusion)
+    sizes = m.geom_size.numpy().copy()
+    positions = np.array([[0.0], [0.47]], dtype=np.float32)[:nworld]
+    expected = []
+    for world in range(nworld):
+      if world:
+        sizes[world, 1, 0] = 0.4
+        mjm.geom_size[1, 0] = 0.4
+      mjd.qpos[:] = positions[world]
+      mujoco.mj_forward(mjm, mjd)
+      expected.append(mjd.sensordata.copy())
+    m.geom_size.assign(sizes)
+    d.qpos.assign(positions)
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    actual = d.sensordata.numpy().copy()
+    _assert_eq(actual, np.stack(expected), "box occlusion")
+    if nworld == 2:
+      self.assertFalse(np.array_equal(actual[0], actual[1]))
+
+    m.rangefinder_occlusion = False
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_pos(m, d)
+    np.testing.assert_array_equal(d.sensordata.numpy(), actual)
+
+  @parameterized.parameters(1, 2)
   def test_camera_tiles(self, nworld):
     """Compare partial tiles, projections, mixed sites and scheduled rays with a full scan."""
     mjm, mjd, m, d = test_data.fixture(

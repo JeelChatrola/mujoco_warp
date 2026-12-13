@@ -709,6 +709,111 @@ def _sensor_rangefinder(
   )
 
 
+@wp.func
+def _behind_box_face(
+  # In:
+  eye: wp.vec3,
+  face: wp.mat33,
+  size: wp.vec3,
+  axis: int,
+  center: wp.vec3,
+  other: wp.mat33,
+  half: wp.vec3,
+) -> bool:
+  """All corners must be behind the face and strictly within its projected edges."""
+  depth = wp.abs(eye[axis]) - size[axis]
+  forward = wp.where(eye[axis] > 0.0, -face[axis], face[axis])
+  pad = 0.001 * (depth + wp.length(center) + wp.length(half))
+  if not (wp.dot(center, forward) > depth + wp.dot(wp.abs(other @ forward), half) + pad):
+    return False
+
+  # On the face the local coordinate of ray v is eye[j] + depth * v[j] / dot(forward, v).
+  for k in range(1, 3):
+    j = (axis + k) % 3
+    for sign in range(-1, 2, 2):
+      normal = (size[j] - float(sign) * eye[j]) * forward - float(sign) * depth * face[j]
+      radius = wp.dot(wp.abs(other @ normal), half)
+      if not (wp.dot(center, normal) > radius + pad * wp.length(normal)):
+        return False
+  return True
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _camera_hidden_boxes(
+  # Model:
+  ngeom: int,
+  body_weldid: wp.array[int],
+  geom_type: wp.array[int],
+  geom_bodyid: wp.array[int],
+  geom_matid: wp.array2d[int],
+  geom_group: wp.array[int],
+  geom_size: wp.array2d[wp.vec3],
+  geom_rgba: wp.array2d[wp.vec4],
+  cam_bodyid: wp.array[int],
+  cam_projection: wp.array[int],
+  mat_rgba: wp.array2d[wp.vec4],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  cam_xpos_in: wp.array2d[wp.vec3],
+  # Out:
+  hidden_out: wp.array3d[wp.uint32],
+):
+  """Select one large box face per perspective camera and mark hidden boxes in 32-bit words."""
+  worldid, cam, word, lane = wp.tid()
+  origin = cam_xpos_in[worldid, cam]
+  sizes = geom_size[worldid % geom_size.shape[0]]
+  score = float(0.05)
+  pick = int(-1)
+  if cam_projection[cam] == ProjectionType.PERSPECTIVE:
+    # Sample a fixed number of potential occluders. Every word can be computed independently.
+    g = 8 + (ngeom - 17) * (lane - 8) // 15
+    if lane < 8:
+      g = lane
+    elif lane >= 24:
+      g = ngeom - 32 + lane
+    if geom_type[g] == GeomType.BOX and not ray.ray_eliminate(
+      body_weldid,
+      geom_bodyid,
+      geom_matid[worldid % geom_matid.shape[0]],
+      geom_group,
+      geom_rgba[worldid % geom_rgba.shape[0]],
+      mat_rgba[worldid % mat_rgba.shape[0]],
+      g,
+      vec6(MJ_MAXVAL),
+      True,
+      cam_bodyid[cam],
+    ):
+      delta = origin - geom_xpos_in[worldid, g]
+      length = wp.length(delta)
+      local = wp.transpose(math.quat_to_mat(geom_xquat_in[worldid, g])) @ delta
+      for j in range(3):
+        depth = wp.abs(local[j]) - sizes[g][j]
+        if depth > 0.25 * length and length > MJ_MINVAL:
+          span = wp.min(sizes[g][(j + 1) % 3], sizes[g][(j + 2) % 3])
+          weight = (span / length) * (depth / length)
+          if weight > score:
+            score = weight
+            pick = 3 * g + j
+
+  largest = wp.tile_max(wp.tile(score))[0]
+  selected = wp.tile_max(wp.tile(wp.where(score == largest, pick, -1)))[0]
+  box = wp.max(0, selected // 3)
+  axis = selected % 3
+  face = wp.transpose(math.quat_to_mat(geom_xquat_in[worldid, box]))
+  eye = face @ (origin - geom_xpos_in[worldid, box])
+  g = 32 * word + lane
+  flag = wp.uint32(0)
+  if selected >= 0 and g < ngeom and g != box and geom_type[g] == GeomType.BOX:
+    center = geom_xpos_in[worldid, g] - origin
+    other = wp.transpose(math.quat_to_mat(geom_xquat_in[worldid, g]))
+    if _behind_box_face(eye, face, sizes[box], axis, center, other, sizes[g]):
+      flag = wp.uint32(1) << wp.uint32(lane)
+  bits = wp.tile_sum(wp.tile(flag))[0]
+  if lane == 0:
+    hidden_out[worldid, cam, word] = bits
+
+
 @wp.kernel(module="unique", enable_backward=False)
 def _camera_rays(
   # Model:
@@ -757,6 +862,7 @@ def _camera_rays(
   site_pnt_in: wp.array2d[wp.vec3],
   site_vec_in: wp.array2d[wp.vec3],
   tiles: wp.array[wp.vec4i],
+  hidden: wp.array3d[wp.uint32],
   bodyexclude: wp.array[int],
   sensor_compute: wp.array2d[bool],
   out_adr: wp.array2d[int],
@@ -809,7 +915,10 @@ def _camera_rays(
   for start in range(0, ngeom, wp.static(RANGEFINDER_TILE_WIDTH * RANGEFINDER_TILE_HEIGHT)):
     g = start + lane
     flag = wp.uint32(0)
-    if g < ngeom:
+    skip = bool(False)
+    if hidden.shape[0] > 0 and sensor_objtype[sensorid] == ObjType.CAMERA:
+      skip = (hidden[worldid, sensor_objid[sensorid], start // 32] & (wp.uint32(1) << wp.uint32(lane))) != wp.uint32(0)
+    if g < ngeom and not skip:
       kind = geom_type[g]
       # The scaled ellipsoid quadratic can admit hits beyond its geometric bound for thin axes.
       visible = kind == GeomType.PLANE or kind == GeomType.HFIELD or kind == GeomType.ELLIPSOID
@@ -1511,6 +1620,32 @@ def _compute_sensor_pos(
         )
 
       if tiled:
+        if m.rangefinder_occlusion:
+          hidden = wp.empty((d.nworld, m.ncam, (m.ngeom + 31) // 32), dtype=wp.uint32)
+          wp.launch_tiled(
+            _camera_hidden_boxes,
+            dim=hidden.shape,
+            inputs=[
+              m.ngeom,
+              m.body_weldid,
+              m.geom_type,
+              m.geom_bodyid,
+              m.geom_matid,
+              m.geom_group,
+              m.geom_size,
+              m.geom_rgba,
+              m.cam_bodyid,
+              m.cam_projection,
+              m.mat_rgba,
+              d.geom_xpos,
+              d.geom_xquat,
+              d.cam_xpos,
+            ],
+            outputs=[hidden],
+            block_dim=32,
+          )
+        else:
+          hidden = wp.empty((0, 0, 0), dtype=wp.uint32)
         wp.launch_tiled(
           _camera_rays,
           dim=(d.nworld, m.rangefinder_tiles.shape[0]),
@@ -1558,6 +1693,7 @@ def _compute_sensor_pos(
             rangefinder_pnt,
             rangefinder_vec,
             m.rangefinder_tiles,
+            hidden,
             m.sensor_rangefinder_bodyid,
             sensor_compute,
             out_adr,
