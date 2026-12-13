@@ -15,6 +15,8 @@
 
 """Tests for Warp launch utilities."""
 
+import gc
+import weakref
 from unittest import mock
 
 import warp as wp
@@ -55,6 +57,30 @@ class WarpUtilTest(parameterized.TestCase):
       self.assertLessEqual(width, capacity)
       self.assertEqual(width % 32, 0)
       occupancy.assert_called_once_with(kernel, device)
+
+  def test_kernel_cache_miss_releases_caller(self):
+    """A new Warp function must not keep the enclosing simulation frame alive until GC."""
+
+    @warp_util.cache_kernel
+    def build():
+      @wp.func
+      def square(x: float):
+        return x * x
+
+      return square
+
+    def run():
+      scratch = wp.empty(1, dtype=float)
+      build()
+      return weakref.ref(scratch)
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+      self.assertIsNone(run()())
+    finally:
+      if enabled:
+        gc.enable()
 
   def test_event_tracer_cpu_noop(self):
     """EventTracer is a no-op on CPU where CUDA event timing is unavailable."""

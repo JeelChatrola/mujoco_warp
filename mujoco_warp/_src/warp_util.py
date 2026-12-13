@@ -20,6 +20,8 @@ import warnings
 
 import warp as wp
 
+from mujoco_warp._src import util_pkg
+
 _STACK = None
 
 
@@ -152,6 +154,18 @@ def event_scope(fn, name: str = ""):
 
 
 _KERNEL_CACHE = {}
+# TODO: remove the workaround once Warp >= 1.19 is required.
+_RETAINS_FUNC_FRAME = util_pkg.check_version("warp-lang<1.19", wp.__version__)
+
+
+def build_kernel(factory, *args):
+  """Keep old Warp function decorators from retaining their caller's workspace."""
+  if _RETAINS_FUNC_FRAME:
+    # Warp's @func and @func_native leave a reference cycle through inspect.currentframe().
+    # A generator drops its caller on yield. Without that boundary, graph allocations can
+    # survive until GC runs inside a conditional child graph, where CUDA cannot free them.
+    return next(factory(*args) for _ in (None,))
+  return factory(*args)
 
 
 def cache_kernel(func):
@@ -167,7 +181,7 @@ def cache_kernel(func):
 
     key = tuple(_hash_arg(a) for a in args) + (func.__module__, func.__name__)
     if key not in _KERNEL_CACHE:
-      _KERNEL_CACHE[key] = func(*args)
+      _KERNEL_CACHE[key] = build_kernel(func, *args)
     return _KERNEL_CACHE[key]
 
   return wrapper

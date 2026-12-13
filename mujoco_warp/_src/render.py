@@ -14,6 +14,7 @@
 # ==============================================================================
 
 import dataclasses
+import weakref
 from typing import Tuple
 
 import warp as wp
@@ -46,6 +47,7 @@ from mujoco_warp._src.types import OptixScene
 from mujoco_warp._src.types import ProjectionType
 from mujoco_warp._src.types import RenderContext
 from mujoco_warp._src.types import vec8
+from mujoco_warp._src.warp_util import build_kernel
 from mujoco_warp._src.warp_util import event_scope
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -1015,6 +1017,11 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
 
 
 def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
+  # Only the specialization values should outlive the render context, even on older Warp.
+  return build_kernel(_compile_megakernel, nlight, weakref.proxy(rc), block_dim)
+
+
+def _compile_megakernel(nlight: int, rc: RenderContext, block_dim: int):
   """Construct the specialised megakernel for this context."""
   has_splats = rc.splat_count > 0 and (rc.any_rgb or rc.any_depth)
 
