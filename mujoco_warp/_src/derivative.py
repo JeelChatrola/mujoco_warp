@@ -603,6 +603,19 @@ def _nonzero_mask(x: float) -> float:
   return 0.0
 
 
+@wp.func
+def _mass_address(rownnz: wp.array[int], rowadr: wp.array[int], colind: wp.array[int], i: int, j: int) -> int:
+  """Locate M[i, j] in the lower triangle, or return -1 if j is not an ancestor of i."""
+  # A row contains the path to its DOF, ordered from root to leaf. The position
+  # of an ancestor equals the position of its own diagonal in its own row.
+  depth = rownnz[j]
+  if depth <= rownnz[i]:
+    adr = rowadr[i] + depth - 1
+    if colind[adr] == j:
+      return adr
+  return -1
+
+
 @cache_kernel
 def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -613,7 +626,9 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
-    M_elemid: wp.array2d[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
     # Data in:
     moment_rownnz_in: wp.array2d[int],
     moment_rowadr_in: wp.array2d[int],
@@ -647,7 +662,7 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
           continue
         dofj = moment_colind_in[worldid, rowadrj]
 
-        elemid = M_elemid[dofi, dofj]
+        elemid = _mass_address(M_rownnz, M_rowadr, M_colind, dofi, dofj)
         if elemid >= 0:
           contrib = moment_i * moment_j * vel
           wp.atomic_add(qDeriv_out[worldid], elemid, contrib)
@@ -746,7 +761,9 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
     actuator_gear: wp.array2d[wp.spatial_vector],
-    M_elemid: wp.array2d[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
     # Data in:
     plastic_in: wp.array2d[float],
     ten_J_in: wp.array2d[float],
@@ -838,7 +855,7 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
         if Jj == 0.0:
           continue
         dofj = ten_J_colind[sparseid_j]
-        elemid = M_elemid[dofi, dofj]
+        elemid = _mass_address(M_rownnz, M_rowadr, M_colind, dofi, dofj)
         if elemid >= 0:
           wp.atomic_add(qDeriv_out[worldid], elemid, scale_Ji * Jj)
 
@@ -2015,7 +2032,9 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         _qderiv_actuator_passive_actuation_sparse(m.nM if det_atomics else 0, det_atomics),
         dim=(d.nworld, m.nactuator),
         inputs=[
-          m.M_elemid,
+          m.M_rownnz,
+          m.M_rowadr,
+          m.M_colind,
           d.moment_rownnz,
           d.moment_rowadr,
           d.moment_colind,
@@ -2082,7 +2101,9 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         m.actuator_damping,
         m.actuator_dampingpoly,
         m.actuator_gear,
-        m.M_elemid,
+        m.M_rownnz,
+        m.M_rowadr,
+        m.M_colind,
         d.plastic,
         d.ten_J,
         d.ten_length,

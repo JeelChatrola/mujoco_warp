@@ -554,6 +554,39 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.mesh_hulledge_vert.numpy(), mjm.mesh_hulledge_vert)
     np.testing.assert_array_equal(m.mesh_hulledge_id.numpy(), mjm.mesh_hulledge_id)
 
+  @parameterized.parameters(64, 65)
+  def test_mass_addresses(self, copies):
+    """Check the dense Newton threshold and gather addresses for sibling DOFs."""
+    mjm = mujoco.MjModel.from_xml_string(
+      f"""
+      <mujoco>
+        <worldbody>
+          <replicate count="{copies}" offset="1 0 0">
+            <body>
+              <freejoint/><geom size=".1"/>
+              <body pos="0 .2 0"><joint/><geom size=".1"/></body>
+              <body pos="0 -.2 0"><joint/><geom size=".1"/></body>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m = put_model(mjm)
+    nlookup = m.nv if m.nv <= types.CHOLESKY_LARGE_DIM else 0
+    self.assertEqual(m.M_dense_adr.shape, (nlookup, nlookup))
+
+    expected = np.full((m.nv, m.nv), -1, dtype=np.int32)
+    for i, (start, count) in enumerate(zip(mjm.M_rowadr, mjm.M_rownnz)):
+      indices = np.arange(start, start + count)
+      expected[i, mjm.M_colind[indices]] = indices
+    (tile,) = m.M_tiles
+    blocks = np.stack([expected[i : i + tile.size, i : i + tile.size] for i in tile.adr.numpy()])
+    blocks = np.maximum(blocks, blocks.transpose(0, 2, 1))
+    np.testing.assert_array_equal(tile.elemid.numpy(), np.where(blocks < 0, m.nC, blocks).ravel())
+    np.testing.assert_array_equal(m.M_elemid.numpy(), expected)
+    self.assertIs(m.M_elemid, m.M_elemid)
+
   def test_M_tile_pattern(self):
     """Two 24-DOF chains: tile 1 holds DOFs of both, tile 2 only couples to the second chain."""
     links = "".join('<body><joint axis="0 1 0"/><geom size=".1"/>' for _ in range(24)) + "</body>" * 24
