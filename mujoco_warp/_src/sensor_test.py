@@ -415,8 +415,8 @@ class SensorTest(parameterized.TestCase):
             <joint type="slide" axis="1 0 0"/>
             <geom size=".3"/>
             <site name="probe" euler="180 0 0"/>
-            <camera name="ortho" projection="orthographic" resolution="17 13" fovy="2"/>
-            <camera name="persp" resolution="19 15" sensorsize="3 2" focal="2 1.5" principal=".1 -.1"/>
+            <camera name="ortho" projection="orthographic" resolution="43 31" fovy="2"/>
+            <camera name="persp" resolution="35 25" sensorsize="3 2" focal="2 1.5" principal=".1 -.1"/>
           </body>
         </worldbody>
         <sensor>

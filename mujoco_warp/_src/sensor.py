@@ -1461,7 +1461,9 @@ def _compute_sensor_pos(
 ):
   # rangefinder
   if m.nrangefinder > 0 and (type_mask & (1 << int(SensorType.RANGEFINDER))):
-    tiled = m.rangefinder_tiles.shape[0] > 0 and d.sensordata.device.is_cuda
+    # On a small image with many geoms, keep the original parallel reduction over geoms.
+    enough_pixels = m.ngeom < 8 or d.nworld * m.nrangefinder >= 2048
+    tiled = m.rangefinder_tiles.shape[0] > 0 and d.sensordata.device.is_cuda and enough_pixels
     # Keep site rotation rounding in the original kernel. Tiled camera rays need no scratch.
     ninit = m.nrangefinder_site if tiled else m.nrangefinder
     rangefinder_pnt = wp.empty((d.nworld, ninit), dtype=wp.vec3)
