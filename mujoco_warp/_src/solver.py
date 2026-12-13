@@ -1502,7 +1502,8 @@ def linesearch_iterative_kernel_func(
     # Non-elliptic constraints (equality, friction, limit) now use direct
     # evaluation from (Jaref, jv, efc_D), avoiding quad reads entirely.
     if wp.static(IS_ELLIPTIC):
-      # elliptic-only config values
+      # Only the primary row evaluates the cone. Its three coefficients use
+      # rows 0, 1 and 2. Torsion and rolling rows have no quad storage to read.
       impratio_invsqrt = opt_impratio_invsqrt[dw % opt_impratio_invsqrt.shape[0]]
       nacon = nacon_in[0]
 
@@ -1642,16 +1643,17 @@ def linesearch_iterative_kernel_func(
 
         if efc_type == types.ConstraintType.CONTACT_ELLIPTIC:
           efc_id = efc_id_in[rw, efcid]
-          contact_friction = contact_friction_in[efc_id]
           efc_addr0 = contact_efc_address_in[efc_id, 0]
+          if efcid != efc_addr0:
+            continue
+          contact_friction = contact_friction_in[efc_id]
           efc_addr1 = contact_efc_address_in[efc_id, 1]
           efc_addr2 = contact_efc_address_in[efc_id, 2]
           ctx_quad = ctx_quad_in[rw, efcid]
           quad1 = ctx_quad_in[rw, efc_addr1]
           quad2 = ctx_quad_in[rw, efc_addr2]
           if wp.static(IS_DISCRETE):
-            if efcid == efc_addr0:
-              mu_scale = elliptic_mu_scale(efc_D_in[rw, efc_addr0], efc_D_in[rw, efc_addr1])
+            mu_scale = elliptic_mu_scale(efc_D_in[rw, efc_addr0], efc_D_in[rw, efc_addr1])
 
         if wp.static(NEWTON):
           local_lo_in += _compute_efc_eval_pt(
@@ -1776,16 +1778,17 @@ def linesearch_iterative_kernel_func(
 
             if efc_type == types.ConstraintType.CONTACT_ELLIPTIC:
               efc_id = efc_id_in[rw, efcid]
-              contact_friction = contact_friction_in[efc_id]
               efc_addr0 = contact_efc_address_in[efc_id, 0]
+              if efcid != efc_addr0:
+                continue
+              contact_friction = contact_friction_in[efc_id]
               efc_addr1 = contact_efc_address_in[efc_id, 1]
               efc_addr2 = contact_efc_address_in[efc_id, 2]
               ctx_quad = ctx_quad_in[rw, efcid]
               quad1 = ctx_quad_in[rw, efc_addr1]
               quad2 = ctx_quad_in[rw, efc_addr2]
               if wp.static(IS_DISCRETE):
-                if efcid == efc_addr0:
-                  mu_scale = elliptic_mu_scale(efc_D_in[rw, efc_addr0], efc_D_in[rw, efc_addr1])
+                mu_scale = elliptic_mu_scale(efc_D_in[rw, efc_addr0], efc_D_in[rw, efc_addr1])
 
             local_lo_in += _compute_efc_eval_pt(
               efcid,
@@ -1862,16 +1865,17 @@ def linesearch_iterative_kernel_func(
 
             if efc_type == types.ConstraintType.CONTACT_ELLIPTIC:
               efc_id = efc_id_in[rw, efcid]
-              contact_friction = contact_friction_in[efc_id]
               efc_addr0 = contact_efc_address_in[efc_id, 0]
+              if efcid != efc_addr0:
+                continue
+              contact_friction = contact_friction_in[efc_id]
               efc_addr1 = contact_efc_address_in[efc_id, 1]
               efc_addr2 = contact_efc_address_in[efc_id, 2]
               ctx_quad = ctx_quad_in[rw, efcid]
               quad1 = ctx_quad_in[rw, efc_addr1]
               quad2 = ctx_quad_in[rw, efc_addr2]
               if wp.static(IS_DISCRETE):
-                if efcid == efc_addr0:
-                  mu_scale = elliptic_mu_scale(efc_D_in[rw, efc_addr0], efc_D_in[rw, efc_addr1])
+                mu_scale = elliptic_mu_scale(efc_D_in[rw, efc_addr0], efc_D_in[rw, efc_addr1])
 
             r_lo, r_hi, r_mid = _compute_efc_eval_pt_3alphas(
               efcid,
