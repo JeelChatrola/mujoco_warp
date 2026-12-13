@@ -142,9 +142,6 @@ def create_solver_context(
   elliptic_incremental = _incremental_elliptic(m)
   alloc_incremental = alloc_h and (m.opt.cone != types.ConeType.ELLIPTIC or elliptic_incremental)
   alloc_cone_rows = alloc_h and m.opt.cone == types.ConeType.ELLIPTIC and not m.is_sparse
-  alloc_solve_ld_scratch = (
-    alloc_mgrad and d.qLD.shape[1] > m.qLD_block_total and bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  )
   has_passive = _has_passive(m)
   alloc_tw_diag = (
     m.opt.integrator == types.IntegratorType.DISCRETE
@@ -210,7 +207,6 @@ def create_solver_context(
     quad_changed_ids=wp.empty((nworld, njmax), dtype=int) if alloc_incremental else wp.empty((nworld, 0), dtype=int),
     quad_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     state_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
-    solve_ld_scratch=wp.empty((nworld, nv_pad), dtype=float) if alloc_solve_ld_scratch else None,
     tw_diag=wp.empty((nworld, nv), dtype=float) if alloc_tw_diag else None,
     tree_blk_val=wp.empty((nworld, m.nefm_tree_val), dtype=float) if alloc_tree_blk else None,
     tree_blk_active=wp.empty((nworld, m.nefm_tree_blk), dtype=bool) if alloc_tree_blk else None,
@@ -7921,16 +7917,15 @@ def _update_mgrad_cg(m: types.Model, d: types.Data, ctx: SolverContext):
         d,
         ctx.Mgrad,
         ctx.grad,
-        x_scratch=ctx.solve_ld_scratch,
         tw_diag=ctx.tw_diag,
         skip=ctx.done,
         tree_blk_val=ctx.tree_blk_val,
         tree_blk_active=ctx.tree_blk_active,
       )
     else:
-      smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch)
+      smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, ctx.Mgrad, ctx.grad)
   else:
-    smooth.solve_m(m, d, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch)
+    smooth.solve_m(m, d, ctx.Mgrad, ctx.grad)
 
 
 def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, grad: bool = True):

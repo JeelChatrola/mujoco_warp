@@ -2485,6 +2485,49 @@ class SmoothTest(parameterized.TestCase):
     mjw.solve_m(m, d, res, d.qfrc_smooth)
     _assert_eq(res.numpy()[0], ref[0], "M \\ qfrc_smooth (mixed blocks)")
 
+  @parameterized.parameters(1, 2)
+  def test_deterministic_sparse_solve(self, nworld):
+    """Sparse solves support aliased input, multiple trees and levels wider than a block."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option><flag contact="disable"/></option>
+        <default><joint armature=".5"/><geom size=".02" mass=".01"/></default>
+        <worldbody>
+          <replicate count="2" offset="1 0 0">
+            <body>
+              <freejoint/><geom/>
+              <replicate count="133" offset="0 .002 0">
+                <body><joint axis="1 0 0"/><geom pos="0 .01 0"/></body>
+              </replicate>
+              <body><joint type="ball"/><geom pos=".1 0 0"/></body>
+            </body>
+          </replicate>
+          <body><joint/><geom/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    m.opt.deterministic = types.DeterminismType.ATOMICS
+    rhs = np.random.default_rng(39).normal(size=(nworld, mjm.nv)).astype(np.float32)
+    expected = np.empty(rhs.shape)
+    mujoco.mj_solveM(mjm, mjd, expected, rhs)
+    b = wp.array(rhs)
+    x = wp.full_like(b, wp.inf)
+    mjw.factor_m(m, d)
+    with mock.patch.object(wp, "launch", wraps=wp.launch) as launch:
+      mjw.solve_m(m, d, x, b)
+    self.assertEqual(sum(call.args[0] is smooth._solve_LD_sparse_gather(False) for call in launch.call_args_list), 1)
+    actual = x.numpy().copy()
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+    with wp.ScopedCapture() as capture:
+      mjw.solve_m(m, d, x, x)
+    for _ in range(3):
+      x.assign(rhs)
+      wp.capture_launch(capture.graph)
+      self.assertEqual(x.numpy().tobytes(), actual.tobytes())
+
   @parameterized.product(nworld=(1, 2), mode=("separate", "combined", "deterministic", "all_sparse", "wide"))
   def test_sparse_factor_sleep(self, nworld, mode):
     def chain(n):
