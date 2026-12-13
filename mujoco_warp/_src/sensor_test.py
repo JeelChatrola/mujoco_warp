@@ -1191,6 +1191,72 @@ class SensorTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
 
+  @parameterized.product(nworld=(1, 2), kind=("vertex", "element", "pinned", "interpolated"))
+  def test_flex_contact_sensors(self, nworld, kind):
+    """A flex side belongs to a vertex or node body, never the last geom in the model."""
+    ground = '<geom size=".2"/>'
+    height = 0.19
+    flex = 'count="3 3 1" dim="2"'
+    pin = ""
+    names = [f"cloth_{i}" for i in range(9)]
+    if kind == "vertex":
+      ground = '<geom type="plane" size="1 1 .01"/>'
+      height = 0.013
+    elif kind == "interpolated":
+      height = 0.305
+      flex = 'count="3 3 3" dim="3" dof="trilinear"'
+      names = [f"cloth_{i}_{j}_{k}" for i in range(2) for j in range(2) for k in range(2)]
+    elif kind == "pinned":
+      ground = '<body><freejoint/><geom size=".2" mass="1"/></body>'
+      pin = '<pin id="0"/>'
+      names = names[1:]
+
+    sensors = "".join(
+      f"""
+      <contact body1="{name}" data="found"/>
+      <contact body2="{name}" data="found force" reduce="maxforce"/>"""
+      for name in ["far", *names]
+    )
+    mjm, mjd, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="elliptic"/>
+        <worldbody>
+          {ground}
+          <site name="ground" size=".9"/>
+          <body name="far" pos="3 0 1">
+            <freejoint/>
+            <geom size=".04"/>
+            <site name="stray" size="5"/>
+          </body>
+          <flexcomp name="cloth" type="grid" {flex} spacing=".11 .11 .11" pos="0 0 {height}" radius=".015" mass=".09">
+            <contact selfcollide="none"/>
+            {pin}
+          </flexcomp>
+        </worldbody>
+        <sensor>
+          <touch site="stray"/>
+          <touch site="ground"/>
+          {sensors}
+        </sensor>
+      </mujoco>""",
+      nworld=nworld,
+      nconmax=64,
+      njmax=256,
+    )
+    mjd.qvel[:] = np.linspace(-0.34, 0.93, mjm.nv)
+    mujoco.mj_forward(mjm, mjd)
+    self.assertGreater(mjd.ncon, 0)
+    self.assertEqual(mjd.sensordata[0], 0.0)
+    self.assertEqual(mjd.sensordata[2], 0.0)
+    self.assertEqual(mjd.sensordata[7::5].sum(), mjd.ncon)
+    self.assertEqual(m.sensor_contact_pos_bybody.shape[1], 1)
+    d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=64, njmax=256)
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_pos(m, d)
+    mjw.sensor_acc(m, d)
+    _assert_eq(d.sensordata.numpy(), np.tile(mjd.sensordata, (nworld, 1)), "flex contacts")
+
   @parameterized.parameters(1, 2)
   def test_contact_sensors_indexed_by_body(self, nworld):
     """Compare every stage with native sensors, including reversed contacts and empty rows."""
