@@ -1420,11 +1420,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (geom1, geom2, nxn_pairid_contact), body_isdofancestor[:, : mjm.nv])
 
   sensor_collision_adr = np.nonzero(is_collision_sensor)[0]
-  collision_sensor_adr = np.full(mjm.nsensor, -1)
-  collision_sensor_adr[sensor_collision_adr] = np.arange(len(sensor_collision_adr))
-
-  nxn_pairid_collision = -1 * np.ones(len(geom1), dtype=int)
-  pairids = []
+  nxn_pairid_collision = np.full(len(geom1), -1, dtype=np.int32)
+  m.nsensorcollision = 0
   sensor_collision_start_adr = []
   for i in range(sensor_collision_adr.size):
     sensorid = sensor_collision_adr[i]
@@ -1450,18 +1447,15 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     # collide all pairs
     for geom1id in range(id1, id1 + n1):
       for geom2id in range(id2, id2 + n2):
-        pairid = math.upper_tri_index(mjm.ngeom, min(geom1id, geom2id), max(geom1id, geom2id))
+        pairid = math.upper_tri_index_host(mjm.ngeom, min(geom1id, geom2id), max(geom1id, geom2id))
 
-        if pairid in pairids:
-          sensor_collision_start_adr.append(nxn_pairid_collision[pairid])
-        else:
-          npairids = len(pairids)
-          nxn_pairid_collision[pairid] = npairids
-          sensor_collision_start_adr.append(npairids)
-          pairids.append(pairid)
+        # Reuse the pair table for duplicate and reversed sensor requests.
+        if nxn_pairid_collision[pairid] < 0:
+          nxn_pairid_collision[pairid] = m.nsensorcollision
+          m.nsensorcollision += 1
+        sensor_collision_start_adr.append(nxn_pairid_collision[pairid])
 
-  m.nsensorcollision = (nxn_pairid_collision >= 0).sum()
-  m.sensor_collision_start_adr = np.array(sensor_collision_start_adr)
+  m.sensor_collision_start_adr = np.array(sensor_collision_start_adr, dtype=np.int32)
   nxn_include = (nxn_pairid_contact > -2) | (nxn_pairid_collision >= 0)
 
   if nxn_include.sum() < 250_000:
@@ -3122,7 +3116,7 @@ def _nxn_pairid_contact(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np
   # contact pairs
   for i in range(mjm.npair):
     g1, g2 = int(mjm.pair_geom1[i]), int(mjm.pair_geom2[i])
-    nxn_pairid_contact[math.upper_tri_index(mjm.ngeom, min(g1, g2), max(g1, g2))] = i
+    nxn_pairid_contact[math.upper_tri_index_host(mjm.ngeom, min(g1, g2), max(g1, g2))] = i
 
   return geom1, geom2, nxn_pairid_contact
 
