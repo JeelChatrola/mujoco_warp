@@ -1065,6 +1065,7 @@ def _ray(
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
   # In:
+  num_threads: int,
   pnt: wp.array2d[wp.vec3],
   vec: wp.array2d[wp.vec3],
   geomgroup: vec6,
@@ -1084,8 +1085,6 @@ def _ray(
     if not mask[worldid, idx]:
       return
 
-  num_threads = wp.block_dim()
-
   ray_origin = pnt[worldid % pnt.shape[0], rayid]
   ray_dir = vec[worldid % vec.shape[0], rayid]
 
@@ -1093,61 +1092,53 @@ def _ray(
   min_geomid = int(-1)
   min_normal = wp.vec3()
 
-  upper = ((ngeom + num_threads - 1) // num_threads) * num_threads
-  for geomid in range(tid, upper, num_threads):
-    if geomid < ngeom:
-      dist, normal = _ray_geom_mesh(
-        nmeshface,
-        body_weldid,
-        bvh_child,
-        bvh_nodeid,
-        bvh_aabb,
-        bvh_next,
-        geom_type,
-        geom_bodyid,
-        geom_dataid,
-        geom_matid,
-        geom_group,
-        geom_size,
-        geom_rgba,
-        mesh_vertadr,
-        mesh_faceadr,
-        mesh_bvhadr,
-        mesh_vert,
-        mesh_face,
-        hfield_size,
-        hfield_nrow,
-        hfield_ncol,
-        hfield_adr,
-        hfield_data,
-        mat_rgba,
-        geom_xpos_in,
-        geom_xquat_in,
-        worldid,
-        ray_origin,
-        ray_dir,
-        geomgroup,
-        flg_static,
-        bodyexclude[rayid],
-        geomid,
-      )
-      if dist < 0:
-        dist = MJ_MAXVAL
-    else:
-      dist = MJ_MAXVAL
-      normal = wp.vec3()
+  for geomid in range(tid, ngeom, num_threads):
+    dist, normal = _ray_geom_mesh(
+      nmeshface,
+      body_weldid,
+      bvh_child,
+      bvh_nodeid,
+      bvh_aabb,
+      bvh_next,
+      geom_type,
+      geom_bodyid,
+      geom_dataid,
+      geom_matid,
+      geom_group,
+      geom_size,
+      geom_rgba,
+      mesh_vertadr,
+      mesh_faceadr,
+      mesh_bvhadr,
+      mesh_vert,
+      mesh_face,
+      hfield_size,
+      hfield_nrow,
+      hfield_ncol,
+      hfield_adr,
+      hfield_data,
+      mat_rgba,
+      geom_xpos_in,
+      geom_xquat_in,
+      worldid,
+      ray_origin,
+      ray_dir,
+      geomgroup,
+      flg_static,
+      bodyexclude[rayid],
+      geomid,
+    )
+    if dist >= 0.0 and dist < min_dist:
+      min_dist = dist
+      min_geomid = geomid
+      min_normal = normal
 
-    tile_dist = wp.tile(dist)
-    local_min_geomid = wp.tile_argmin(tile_dist)
-    local_min_dist = tile_dist[local_min_geomid[0]]
-
-    tile_geomid = wp.tile(geomid)
-    tile_normal = wp.tile(normal, preserve_type=True)
-
-    if local_min_dist < min_dist:
-      min_dist = local_min_dist
-      min_geomid = tile_geomid[local_min_geomid[0]]
-      min_normal = tile_normal[local_min_geomid[0]]
+  if num_threads > 1:
+    # Reduce once per ray. Match mj_ray by picking the lowest geom id at equal distances.
+    best = wp.tile_min(wp.tile(min_dist))[0]
+    winner = wp.tile_min(wp.tile(wp.where(min_dist == best, min_geomid, ngeom)))[0]
+    if min_geomid != winner or (winner < 0 and tid != 0):
+      return
 
   if min_dist >= MJ_MAXVAL:
     dist_out[worldid, rayid] = -1.0
@@ -1432,9 +1423,14 @@ def rays(
   mask_id_in = mask_id if mask_id is not None else wp.empty(0, dtype=int)
   # TODO: Investigate building rc if none and removing the non-accelerated path
   if rc is None:
-    wp.launch_tiled(
+    # For large batches, neighboring rays share a warp and visit the same geom together.
+    # For small batches, spread each ray over a whole block to expose parallelism.
+    # More geoms per ray require more independent rays to cover the serial scan.
+    rays_per_sm = min(512, max(32, 3 * m.ngeom))
+    num_threads = 1 if d.nworld * pnt.shape[1] >= pnt.device.sm_count * rays_per_sm else m.block_dim.ray
+    wp.launch(
       _ray,
-      dim=(d.nworld, pnt.shape[1]),
+      dim=(d.nworld, pnt.shape[1], num_threads),
       inputs=[
         m.ngeom,
         m.nmeshface,
@@ -1463,6 +1459,7 @@ def rays(
         m.mat_rgba,
         d.geom_xpos,
         d.geom_xquat,
+        num_threads,
         pnt,
         vec,
         geomgroup,

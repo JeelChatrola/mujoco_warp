@@ -927,6 +927,64 @@ class RayTest(parameterized.TestCase):
     _assert_eq(normal_bvh.numpy()[:, :2], normal.numpy()[:, :2], "bvh normal")
 
   @parameterized.parameters(1, 2)
+  def test_rays_tied_geoms(self, nworld):
+    """Different batch sizes must choose the same geom for coincident surfaces."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <worldbody>
+            <geom type="sphere" size=".25" pos="3 0 0"/>
+            <geom type="sphere" size=".5"/>
+            <geom type="sphere" size=".5"/>
+          </worldbody>
+        </mujoco>
+      """,
+      nworld=nworld,
+    )
+    for nray in (3, 16385):
+      origins = np.zeros((nworld, nray, 3), dtype=np.float32)
+      origins[:, :, 2] = 2.0
+      origins[1:, :, 2] += 0.5
+      directions = np.zeros_like(origins)
+      directions[:, :, 2] = -2.0
+      directions[:, 1::3, 2] = 2.0
+      mask = np.ones((nworld, nray), dtype=bool)
+      mask[:, 2::3] = False
+      dist = wp.full((nworld, nray), wp.inf, dtype=float)
+      geomid = wp.full((nworld, nray), -2, dtype=int)
+      normal = wp.full((nworld, nray), wp.vec3(wp.inf), dtype=wp.vec3)
+      mjw.rays(
+        m,
+        d,
+        wp.array(origins, dtype=wp.vec3),
+        wp.array(directions, dtype=wp.vec3),
+        vec6(-1, -1, -1, -1, -1, -1),
+        True,
+        wp.full(nray, -1, dtype=int),
+        dist,
+        geomid,
+        normal,
+        mask=wp.array(mask, dtype=bool),
+      )
+      dist_np, id_np, normal_np = dist.numpy(), geomid.numpy(), normal.numpy()
+      for worldid in range(nworld):
+        geom = np.empty(1, dtype=np.int32)
+        n = np.empty(3, dtype=np.float64)
+        t = mujoco.mj_ray(mjm, mjd, origins[worldid, 0], directions[worldid, 0], None, 1, -1, geom, n)
+        self.assertEqual(geom[0], 1)
+        np.testing.assert_array_equal(id_np[worldid, ::3], geom[0])
+        np.testing.assert_allclose(dist_np[worldid, ::3], t, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(normal_np[worldid, ::3], np.broadcast_to(n, normal_np[worldid, ::3].shape))
+      np.testing.assert_array_equal(id_np[:, 1::3], -1)
+      np.testing.assert_array_equal(dist_np[:, 1::3], -1.0)
+      np.testing.assert_array_equal(normal_np[:, 1::3], 0.0)
+      np.testing.assert_array_equal(id_np[:, 2::3], -2)
+      np.testing.assert_array_equal(dist_np[:, 2::3], np.inf)
+      np.testing.assert_array_equal(normal_np[:, 2::3], np.inf)
+      if nworld == 2:
+        self.assertNotEqual(dist_np[0, 0], dist_np[1, 0])
+
+  @parameterized.parameters(1, 2)
   def test_rays_optix(self, nworld):
     """Tests that OptiX rays match the warp BVH rays, including the ray filters."""
     mjm, _, m, d = test_data.fixture(
