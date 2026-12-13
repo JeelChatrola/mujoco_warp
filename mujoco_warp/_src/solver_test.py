@@ -2046,8 +2046,9 @@ class SolverTest(parameterized.TestCase):
     ("max3", (3,)),
     ("max4_mixed", (3, 4)),
     ("max6_mixed", (3, 4, 6)),
+    ("max6_ordered", (3, 4, 6), True),
   )
-  def test_solve_elliptic_sparse_diagonal_inertia(self, condims):
+  def test_solve_elliptic_sparse_diagonal_inertia(self, condims, deterministic=False):
     """Fused sparse cone blocks match the reference Hessian and solve."""
     n = 12  # 72 dofs -> sparse path
     bodies = "".join(
@@ -2067,6 +2068,7 @@ class SolverTest(parameterized.TestCase):
     mjm, mjd, m, _ = test_data.fixture(xml=xml)
     self.assertTrue(m.is_sparse)
 
+    m.opt.deterministic = deterministic
     mjd.qvel[0::6] = 1.5  # slide -> cone middle zone
     mujoco.mj_forward(mjm, mjd)
     self.assertGreater(mjd.nefc, 0)
@@ -3316,6 +3318,65 @@ class SolverTest(parameterized.TestCase):
     # r * vPv underflow: finite and active
     self.assertEqual(active[4], 1)
     self.assertTrue(np.all(np.isfinite(res[4])))
+
+  @parameterized.parameters(1, 2)
+  def test_ordered_sparse_hessian(self, nworld):
+    """Full and signed incremental updates have overlapping rows wider than one warp's triangle."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="Newton" jacobian="sparse" cone="pyramidal"/>
+        <worldbody>
+          <geom type="plane" size="5 5 .1"/>
+          <replicate count="3" offset=".195 0 0">
+            <body pos="0 0 .095">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" mass="1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      njmax=128,
+    )
+    m.opt.deterministic = types.DeterminismType.ATOMICS
+    ctx = solver.create_solver_context(m, d)
+    ctx.done.fill_(False)
+    ctx.grad.zero_()
+    nrow = int(d.nefc.numpy()[0])
+    self.assertGreater(nrow, 32)
+    self.assertEqual(d.efc.J_rownnz.numpy().max(), 12)
+    matrix = np.empty((m.nv, m.nv))
+    mujoco.mj_fullM(mjm, mjd, matrix)
+    jac = np.zeros((nrow, m.nv))
+    cols = d.efc.J_colind.numpy()[0, 0]
+    values = d.efc.J.numpy()[0, 0]
+    for i, (adr, count) in enumerate(zip(d.efc.J_rowadr.numpy()[0, :nrow], d.efc.J_rownnz.numpy()[0, :nrow])):
+      jac[i, cols[adr : adr + count]] = values[adr : adr + count]
+
+    rng = np.random.default_rng(7)
+    weight = rng.uniform(0.1, 0.5, size=d.efc.D.shape).astype(np.float32)
+    d.efc.D.assign(weight)
+    active = rng.random(d.efc.state.shape) < 0.5
+    changed = np.zeros(ctx.quad_changed_ids.shape, dtype=np.int32)
+    changed[:, :nrow] = np.arange(nrow)[::-1]
+    ctx.quad_changed_ids.assign(changed)
+    ctx.quad_changed_count.fill_(nrow)
+    for incremental in (False, True):
+      if incremental:
+        active = ~active
+      d.efc.state.assign(np.where(active, types.ConstraintState.QUADRATIC, types.ConstraintState.SATISFIED).astype(np.int32))
+      if incremental:
+        solver._update_h_incremental(m, d, ctx)
+      else:
+        ctx.h.fill_(wp.inf)
+        solver.solve_hessian(m, d, ctx)
+      h = ctx.h.numpy()
+      for w in range(nworld):
+        diagonal = weight[w, :nrow] * active[w, :nrow]
+        expected = matrix + (jac.T * diagonal) @ jac
+        np.testing.assert_allclose(np.triu(h[w, : m.nv, : m.nv]), np.triu(expected), rtol=1e-5, atol=3e-6)
 
   def test_incremental_vs_full_hessian(self):
     """Tests that incremental Hessian updates produce same result as full recomputation."""
