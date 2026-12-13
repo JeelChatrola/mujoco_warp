@@ -1420,7 +1420,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   contact = _contact_pairs(mjm, packed)
   if not packed:
     nxn_pairid_collision = np.full(len(contact), -1, dtype=np.int32)
-  pairids = []
+  m.nsensorcollision = 0
   sensor_collision_start_adr = []
   for i in range(sensor_collision_adr.size):
     sensorid = sensor_collision_adr[i]
@@ -1446,18 +1446,15 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     # collide all pairs
     for geom1id in range(id1, id1 + n1):
       for geom2id in range(id2, id2 + n2):
-        pairid = math.upper_tri_index(mjm.ngeom, min(geom1id, geom2id), max(geom1id, geom2id))
+        pairid = math.upper_tri_index_host(mjm.ngeom, min(geom1id, geom2id), max(geom1id, geom2id))
 
-        if pairid in pairids:
-          sensor_collision_start_adr.append(nxn_pairid_collision[pairid])
-        else:
-          npairids = len(pairids)
-          nxn_pairid_collision[pairid] = npairids
-          sensor_collision_start_adr.append(npairids)
-          pairids.append(pairid)
+        # Reuse the pair table for duplicate and reversed sensor requests.
+        if nxn_pairid_collision[pairid] < 0:
+          nxn_pairid_collision[pairid] = m.nsensorcollision
+          m.nsensorcollision += 1
+        sensor_collision_start_adr.append(nxn_pairid_collision[pairid])
 
-  m.nsensorcollision = len(pairids)
-  m.sensor_collision_start_adr = np.array(sensor_collision_start_adr)
+  m.sensor_collision_start_adr = np.array(sensor_collision_start_adr, dtype=np.int32)
   if packed:
     nxn_include = contact
     m.nxn_contact_mask = np.packbits(contact, bitorder="little")
@@ -3210,7 +3207,7 @@ def _contact_pairs(mjm: mujoco.MjModel, mask_only: bool) -> np.ndarray:
   # contact pairs
   for i in range(mjm.npair):
     g1, g2 = int(mjm.pair_geom1[i]), int(mjm.pair_geom2[i])
-    nxn_pairid_contact[math.upper_tri_index(mjm.ngeom, min(g1, g2), max(g1, g2))] = i
+    nxn_pairid_contact[math.upper_tri_index_host(mjm.ngeom, min(g1, g2), max(g1, g2))] = i
 
   return nxn_pairid_contact
 

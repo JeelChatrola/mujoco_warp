@@ -3311,6 +3311,26 @@ class IOTest(parameterized.TestCase):
         """
       )
 
+  def test_collision_sensor_repeated_pairs(self):
+    """A partial overlap and reversed endpoints reuse the first assigned pair ids."""
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <body name="a"><geom name="a0" size=".1"/><geom name="a1" size=".1"/></body>
+          <body name="b"><geom name="b0" size=".1"/><geom name="b1" size=".1"/></body>
+        </worldbody>
+        <sensor>
+          <distance geom1="a1" geom2="b1"/>
+          <normal body1="a" body2="b"/>
+          <fromto body1="b" body2="a"/>
+        </sensor>
+      </mujoco>
+    """)
+    m = put_model(mjm)
+    self.assertEqual(m.nsensorcollision, 4)
+    np.testing.assert_array_equal(m.sensor_collision_start_adr.numpy(), [0, 1, 2, 3, 0, 1, 3, 2, 0])
+    np.testing.assert_array_equal(m.nxn_pairid.numpy()[:, 1], [-1, 1, 2, 3, 0, -1])
+
   def test_reset_data_sleep(self):
     """Verify resetting sleep-related fields on a multi-world setup."""
     mjm, _, m, d = test_data.fixture(
