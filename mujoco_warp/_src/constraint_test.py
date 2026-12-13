@@ -150,6 +150,55 @@ def _assert_efc_eq(mjm, m, d, mjd, nefc, name, nv, tol=_TOLERANCE):
 
 
 class ConstraintTest(parameterized.TestCase):
+  @parameterized.product(nworld=(1, 2), jacobian=("dense", "sparse"), has_flex=(False, True))
+  def test_welded_pair_rows(self, nworld, jacobian, has_flex):
+    """Keep contacts with no relative DOFs visible without allocating solver rows."""
+    flex = '<flexcomp name="unused" type="grid" count="2 2 2" spacing=".1 .1 .1" pos="0 0 5" dim="3"/>' if has_flex else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option jacobian="{jacobian}" gravity="0 0 0"/>
+        <worldbody>
+          <geom name="fixed" size=".1" pos="3 0 0"/>
+          <body mocap="true" pos="3 .15 0"><geom name="target" size=".1"/></body>
+          <body>
+            <freejoint/>
+            <geom name="a" size=".1"/>
+            <geom name="b" size=".1" pos="0 .15 0"/>
+            <body pos="0 -.15 0"><geom name="c" size=".1"/></body>
+          </body>
+          <body pos=".18 0 0"><freejoint/><geom size=".1"/></body>
+          {flex}
+        </worldbody>
+        <contact>
+          <pair geom1="a" geom2="b"/>
+          <pair geom1="a" geom2="c"/>
+          <pair geom1="fixed" geom2="target"/>
+        </contact>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=16,
+      njmax=96,
+    )
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 0] -= 0.1
+      d.qpos.assign(qpos)
+    d.contact.efc_address.fill_(999)
+    mjw.forward(m, d)
+    for world in range(nworld):
+      mjd.qpos[:] = d.qpos.numpy()[world]
+      mujoco.mj_forward(mjm, mjd)
+      result = mujoco.MjData(mjm)
+      mjw.get_data_into(result, mjm, d, world)
+      self.assertEqual(int(d.nefc.numpy()[world]), mjd.nefc)
+      self.assertEqual(result.ncon, mjd.ncon)
+      self.assertEqual((result.contact.exclude == 3).sum(), 3)
+      np.testing.assert_array_equal(np.sort(result.contact.exclude), np.sort(mjd.contact.exclude))
+      np.testing.assert_array_equal(result.contact.efc_address[result.contact.exclude == 3], -1)
+      np.testing.assert_allclose(result.qacc, mjd.qacc, rtol=1e-4, atol=1e-4)
+
   @parameterized.parameters(
     *itertools.product(
       (ConeType.PYRAMIDAL, ConeType.ELLIPTIC),

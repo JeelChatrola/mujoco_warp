@@ -37,6 +37,7 @@ wp.set_module_options({"default_grid_stride": False})
 # 0: include, 1: in gap, 2: fused, 3: no dofs, 4: passive.
 CONTACT_EXCLUDE_INCLUDE = 0
 CONTACT_EXCLUDE_GAP = 1
+CONTACT_EXCLUDE_NO_DOFS = 3
 CONTACT_EXCLUDE_PASSIVE = 4
 
 # kinematics lanes: most lanes of a subtree that share a thread block, and the group size that
@@ -4694,6 +4695,13 @@ def get_data_into(
       CONTACT_EXCLUDE_PASSIVE,
       np.where(is_gap, CONTACT_EXCLUDE_GAP, CONTACT_EXCLUDE_INCLUDE),
     )
+    if mjm.npair and ncon:
+      # Explicit rigid pairs can touch without producing any solver rows.
+      geom = result.contact.geom[:ncon]
+      rigid = np.flatnonzero((geom >= 0).all(axis=1) & ~is_passive & ~is_gap)
+      body = mjm.geom_bodyid[geom[rigid]]
+      weld = np.where(mjm.body_treeid[body] >= 0, mjm.body_weldid[body], 0)
+      result.contact.exclude[rigid[weld[:, 0] == weld[:, 1]]] = CONTACT_EXCLUDE_NO_DOFS
     if mjm.nflex > 0:
       result.contact.flex[:ncon] = d.contact.flex[select].numpy()
       result.contact.elem[:ncon] = d.contact.elem[select].numpy()

@@ -3224,6 +3224,25 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enab
 
 
 @wp.func
+def _no_rigid_dofs(
+  # Model:
+  body_weldid: wp.array[int],
+  body_treeid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  # In:
+  geom: wp.vec2i,
+) -> bool:
+  """Explicit pairs can join two geoms with no relative degrees of freedom."""
+  if geom[0] < 0 or geom[1] < 0:
+    return False
+  b1 = geom_bodyid[geom[0]]
+  b2 = geom_bodyid[geom[1]]
+  w1 = wp.where(body_treeid[b1] >= 0, body_weldid[b1], 0)
+  w2 = wp.where(body_treeid[b2] >= 0, body_weldid[b2], 0)
+  return w1 == w2
+
+
+@wp.func
 def _contact_rownnz(
   # Model:
   body_weldid: wp.array[int],
@@ -3256,7 +3275,9 @@ def _contact_rownnz(
 
 
 @cache_kernel
-def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool, flg_speculative: bool):
+def _efc_contact_init(
+  cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool, flg_speculative: bool, check_welded: bool
+):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   IS_SPARSE = is_sparse
 
@@ -3308,6 +3329,9 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     ndim = wp.static(_contact_ndim(cone_type, flg_adhesion, flg_speculative))(
       type_in, condim_in, dist_in, includemargin_in, adhesion_in, conid
     )
+    if wp.static(check_welded):
+      if ndim > 0 and _no_rigid_dofs(body_weldid, body_treeid, geom_bodyid, geom_in[conid]):
+        ndim = 0
     _clear_contact_efc_address(conid, ndim, contact_efc_address_out)
     if ndim == 0:
       return
@@ -3554,6 +3578,7 @@ def _efc_contact_init_flex(
   newton: bool,
   flg_adhesion: bool,
   flg_speculative: bool,
+  check_welded: bool,
   has_flex_interp: bool = True,
 ):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
@@ -3566,6 +3591,7 @@ def _efc_contact_init_flex(
     body_weldid: wp.array[int],
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
+    body_treeid: wp.array[int],
     jnt_bodyid: wp.array[int],
     dof_parentid: wp.array[int],
     geom_bodyid: wp.array[int],
@@ -3631,6 +3657,9 @@ def _efc_contact_init_flex(
     ndim = wp.static(_contact_ndim(cone_type, flg_adhesion, flg_speculative))(
       type_in, condim_in, dist_in, includemargin_in, adhesion_in, conid
     )
+    if wp.static(check_welded):
+      if ndim > 0 and _no_rigid_dofs(body_weldid, body_treeid, geom_bodyid, geom_in[conid]):
+        ndim = 0
     _clear_contact_efc_address(conid, ndim, contact_efc_address_out)
     if ndim == 0:
       return
@@ -6771,13 +6800,16 @@ def _make_rows(
       flg_speculative = speculative_enabled(m)
       if has_flex:
         wp.launch(
-          _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative, m.nflexnode > 0),
+          _efc_contact_init_flex(
+            m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative, m.npair > 0, m.nflexnode > 0
+          ),
           dim=d.naconmax,
           inputs=[
             m.body_parentid,
             m.body_weldid,
             m.body_dofnum,
             m.body_dofadr,
+            m.body_treeid,
             m.jnt_bodyid,
             m.dof_parentid,
             m.geom_bodyid,
@@ -6835,7 +6867,7 @@ def _make_rows(
         )
       else:
         wp.launch(
-          _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
+          _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative, m.npair > 0),
           dim=d.naconmax,
           inputs=[
             m.body_weldid,
@@ -7248,13 +7280,14 @@ _vec9i = wp.types.vector(length=9, dtype=int)
 
 
 @cache_kernel
-def _island_discover_contacts(cone_type: types.ConeType, flg_adhesion: bool, flg_speculative: bool):
+def _island_discover_contacts(cone_type: types.ConeType, flg_adhesion: bool, flg_speculative: bool, check_welded: bool):
   """The contacts' trees and rows for island discovery (_island_discover_sources: the others)."""
   NDIM = _contact_ndim(cone_type, flg_adhesion, flg_speculative)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
+    body_weldid: wp.array[int],
     body_treeid: wp.array[int],
     geom_bodyid: wp.array[int],
     # Data in:
@@ -7280,6 +7313,9 @@ def _island_discover_contacts(cone_type: types.ConeType, flg_adhesion: bool, flg
     ndim = wp.static(NDIM)(type_in, condim_in, dist_in, includemargin_in, adhesion_in, conid)
     if ndim > 0:
       geom = geom_in[conid]
+      if wp.static(check_welded):
+        if _no_rigid_dofs(body_weldid, body_treeid, geom_bodyid, geom):
+          return
       worldid = worldid_in[conid]
       tree0 = body_treeid[geom_bodyid[geom[0]]]
       tree1 = body_treeid[geom_bodyid[geom[1]]]
@@ -7572,9 +7608,10 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
   if contacts:
     with wp.ScopedStream(contact_stream):
       wp.launch(
-        _island_discover_contacts(m.opt.cone, m.flg_adhesion, speculative_enabled(m)),
+        _island_discover_contacts(m.opt.cone, m.flg_adhesion, speculative_enabled(m), m.npair > 0),
         dim=d.naconmax,
         inputs=[
+          m.body_weldid,
           m.body_treeid,
           m.geom_bodyid,
           d.tree_awake if m.opt.enableflags & types.EnableBit.SLEEP else None,
