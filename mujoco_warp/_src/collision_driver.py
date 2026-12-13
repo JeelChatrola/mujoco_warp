@@ -25,7 +25,7 @@ from mujoco_warp._src.collision_convex import convex_narrowphase
 from mujoco_warp._src.collision_convex import prepare_convex_context
 from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import create_collision_context
-from mujoco_warp._src.collision_core import lookup_pairid
+from mujoco_warp._src.collision_core import geom_pairid
 from mujoco_warp._src.collision_core import sap_binary_search
 from mujoco_warp._src.collision_core import sap_range
 from mujoco_warp._src.collision_core import speculative_enabled
@@ -39,7 +39,6 @@ from mujoco_warp._src.collision_speculative import prepare_speculative_context
 from mujoco_warp._src.collision_speculative import speculative_begin_pass
 from mujoco_warp._src.collision_speculative import speculative_narrowphase
 from mujoco_warp._src.math import quat_to_mat
-from mujoco_warp._src.math import upper_tri_index
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BroadphaseFilter
@@ -677,7 +676,7 @@ def _sap_broadphase(
   check_woke: bool = False,
   enable_speculative: bool = False,
   check_sensor_collision: bool = False,
-  has_sensor_pairs: bool = False,
+  has_sweep_pairs: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -695,7 +694,8 @@ def _sap_broadphase(
     nxn_pairid_dense: wp.array[wp.vec2i],
     nxn_pairid_adr: wp.array[int],
     nxn_contact_mask: wp.array[wp.uint8],
-    sensor_pairs: wp.array[wp.vec2i],
+    nxn_pairid_diag: wp.array[wp.vec2i],
+    sweep_pairs: wp.array[wp.vec2i],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -726,17 +726,17 @@ def _sap_broadphase(
     nworldgeom = nworld_in * ngeom
     noverlap = cumulative_sum_in[nworldgeom - 1]
     nworkpackages = noverlap
-    if wp.static(has_sensor_pairs):
+    if wp.static(has_sweep_pairs):
       # A probe can be in range even when the projected intervals are disjoint.
       # Visit it once in a separate range, including when it is also a contact.
-      nworkpackages = noverlap + nworld_in * sensor_pairs.shape[0]
+      nworkpackages = noverlap + nworld_in * sweep_pairs.shape[0]
 
     while worldgeomid < nworkpackages:
-      probe = wp.static(has_sensor_pairs) and worldgeomid >= noverlap
+      probe = wp.static(has_sweep_pairs) and worldgeomid >= noverlap
       if probe:
         probeid = worldgeomid - noverlap
-        worldid = probeid // sensor_pairs.shape[0]
-        pair = sensor_pairs[probeid % sensor_pairs.shape[0]]
+        worldid = probeid // sweep_pairs.shape[0]
+        pair = sweep_pairs[probeid % sweep_pairs.shape[0]]
         geom1 = pair[0]
         geom2 = pair[1]
       else:
@@ -768,12 +768,8 @@ def _sap_broadphase(
           continue
 
       # Find the contact and sensor pair indices only for bodies eligible to collide.
-      if geom2 < geom1:
-        idx = upper_tri_index(ngeom, geom2, geom1)
-      else:
-        idx = upper_tri_index(ngeom, geom1, geom2)
-      pairid = lookup_pairid(nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, idx)
-      if wp.static(has_sensor_pairs):
+      pairid = geom_pairid(ngeom, nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, nxn_pairid_diag, geom1, geom2)
+      if wp.static(has_sweep_pairs):
         if not probe and pairid[1] >= 0:
           continue
       if wp.static(check_sensor_collision):
@@ -1020,7 +1016,7 @@ def sap_broadphase(
       check_woke,
       enable_speculative,
       ctx.sensor_collision_due.size > 0,
-      m.sensor_pairs.size > 0,
+      m.sweep_pairs.size > 0,
     ),
     dim=nsweep,
     inputs=[
@@ -1037,7 +1033,8 @@ def sap_broadphase(
       m.nxn_pairid_dense,
       m.nxn_pairid_adr,
       m.nxn_contact_mask,
-      m.sensor_pairs,
+      m.nxn_pairid_diag,
+      m.sweep_pairs,
       d.geom_xpos,
       d.geom_xquat,
       d.body_awake,

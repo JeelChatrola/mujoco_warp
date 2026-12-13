@@ -1891,6 +1891,7 @@ class Model:
     nxn_pairid_dense: contact and collision sensor IDs, dense or paged
     nxn_pairid_adr: page offsets for sparse ID overrides, -1 for mask-only pages
     nxn_contact_mask: one eligibility bit per geom pair, empty for dense IDs
+    nxn_pairid_diag: explicit contact and sensor IDs for self-pairs when requested
     nxn_rowadr: output offset per row for deferred NxN pairs
     nxn_pairid_list: contact and sensor IDs for eager NxN broadphase
     nxn_body_list: representative body pair per filtered geom pair for sleep culling
@@ -1943,7 +1944,7 @@ class Model:
     rangefinder_sensor_adr: map sensor id to starting rangefinder ray id (nsensor,)
     sensor_collision_start_adr: address for sensor's first
                                 item in collision
-    sensor_pairs: unique geom pairs requested by collision sensors (nsensor_pairs, 2)
+    sweep_pairs: pairs to visit independently of sweep overlap (nsweep_pairs, 2)
     collision_sensor_adr: map sensor id to collision id      (nsensor,)
     sensor_touch_adr: addresses for touch sensors
     sensor_limitfrc_adr: address for limit force sensors
@@ -2569,6 +2570,7 @@ class Model:
   nxn_pairid_dense: array("nnxn_pairid_dense", wp.vec2i)
   nxn_pairid_adr: array("nnxn_pairid_adr", int)
   nxn_contact_mask: array("nnxn_contact_mask", wp.uint8)
+  nxn_pairid_diag: array("nnxn_pairid_diag", wp.vec2i)
   nxn_rowadr: array("nnxn_rowadr", int)
   nxn_pairid_list: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_body_list: array("nnxn_geom_pair_body", wp.vec2i)
@@ -2614,7 +2616,7 @@ class Model:
   sensor_rangefinder_adr: array("nrangefinder", int)
   rangefinder_sensor_adr: array("nsensor", int)
   sensor_collision_start_adr: array("nsensor_collision_start_adr", int)
-  sensor_pairs: array("nsensor_pairs", wp.vec2i)
+  sweep_pairs: array("nsweep_pairs", wp.vec2i)
   collision_sensor_adr: array("nsensor", int)
   sensor_touch_adr: array("nsensor_touch", int)
   sensor_limitfrc_adr: array("nsensor_limitfrc", int)
@@ -2730,8 +2732,16 @@ class Model:
     ids = wp.empty_like(geoms)
     wp.launch(
       collision_core._expand_nxn,
-      dim=self.ngeom - 1,
-      inputs=[self.ngeom, self.geom_bodyid, self.nxn_pairid_dense, self.nxn_pairid_adr, self.nxn_contact_mask, self.nxn_rowadr],
+      dim=self.nxn_rowadr.size,
+      inputs=[
+        self.ngeom,
+        self.geom_bodyid,
+        self.nxn_pairid_dense,
+        self.nxn_pairid_adr,
+        self.nxn_contact_mask,
+        self.nxn_pairid_diag,
+        self.nxn_rowadr,
+      ],
       outputs=[geoms, bodies, ids],
       device=device,
     )
