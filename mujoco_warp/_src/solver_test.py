@@ -471,6 +471,10 @@ class SolverTest(parameterized.TestCase):
       arr.assign(rng.normal(size=arr.shape).astype(np.float32))
     expected = d.efc.Ma.numpy()[:, : m.nv] - d.qfrc_smooth.numpy() - d.qfrc_constraint.numpy()
     expected[awake[:, m.dof_treeid.numpy()] == 0] = 0.0
+    # The discrete solver substitutes padded workspaces only for these two operands.
+    for obj, field in ((d, "qfrc_smooth"), (d.efc, "Ma")):
+      values = getattr(obj, field).numpy()[:, : m.nv]
+      setattr(obj, field, wp.array(np.pad(values, ((0, 0), (0, 6)), constant_values=np.nan)))
     ctx.grad.fill_(wp.inf)
     ctx.grad_dot.fill_(wp.inf)
     solver._launch_newton_gradient(m, d, ctx, ctx.state_changed_count, ctx.done, True)
