@@ -1,5 +1,7 @@
 # MuJoCo Warp performance and correctness
 
+[The extended scaling report](research/SCALING.md) covers deterministic robot replays, larger batches, setup memory and the current compatibility notes.
+
 The largest gain without a camera came from an adhesion kernel. It scheduled work for every combination of actuator, contact slot and degree of freedom, even when a contact could only affect one actuator and six columns. On an RTX 5070 Ti, the generated 256-pad stress test went from **11.835 to 0.207 ms** per step across eight worlds (57.2×). The 32-world shared gripper measured 11.6×. Both cases time the whole physics step.
 
 The gains depend on what dominates the step. The four unmodified control scenes in the first table measured between 0.99× and 1.00×. These benchmarks do not establish a general speedup for locomotion, rendering or arbitrary models.
