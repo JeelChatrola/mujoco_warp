@@ -1243,6 +1243,56 @@ class IOTest(parameterized.TestCase):
         field,
       )
 
+  @parameterized.parameters(1, 2)
+  def test_get_data_into_negative_index(self, nworld):
+    """A negative world index must select the same contacts and state."""
+    mjm, mjd, _, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <worldbody>
+            <geom type="plane" size="1 1 .1"/>
+            <body pos="0 0 .09">
+              <freejoint/>
+              <geom type="sphere" size=".1" pos="-.2 0 0"/>
+              <geom type="sphere" size=".1" pos=".2 0 0"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2,
+    )
+    self.assertEqual(mjd.ncon, 2)
+    if nworld == 2:
+      # Interleave the contacts from the two worlds and translate the second body along x.
+      mjd.qpos[0] += 0.5
+      mujoco.mj_forward(mjm, mjd)
+      qpos = d.qpos.numpy()
+      qpos[1] = mjd.qpos
+      d.qpos.assign(qpos)
+      for field in dataclasses.fields(d.contact):
+        array = getattr(d.contact, field.name)
+        if not array.size:
+          continue
+        values = array.numpy()
+        if field.name == "pos":
+          values[2:] = mjd.contact.pos
+        array.assign(values[[0, 2, 1, 3]])
+      self.assertNotEqual(qpos[0, 0], qpos[1, 0])
+
+    result = mujoco.MjData(mjm)
+    result.qpos.fill(np.inf)
+    mjwarp.get_data_into(result, mjm, d, world_id=-1)
+    self.assertEqual(result.ncon, mjd.ncon)
+    self.assertEqual(result.nefc, mjd.nefc)
+    _assert_eq(result.qpos, mjd.qpos, "qpos")
+    _assert_eq(result.contact.pos, mjd.contact.pos, "contact.pos")
+    np.testing.assert_array_equal(result.contact.geom, mjd.contact.geom)
+    np.testing.assert_array_equal(result.contact.efc_address, mjd.contact.efc_address)
+    for invalid in (-nworld - 1, nworld):
+      with self.assertRaises(IndexError):
+        mjwarp.get_data_into(result, mjm, d, world_id=invalid)
+
   def test_get_data_into_realloc_island(self):
     """Verifies initial copy, arena reallocation after reset, and dynamic expansion of islands."""
     mjm, mjd, m, d = test_data.fixture(
