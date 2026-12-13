@@ -802,7 +802,7 @@ def _lowest_common_ancestor(body_parentid: np.ndarray, body1: int, body2: int) -
 def _sensor_body_index(mjm: mujoco.MjModel, ids: np.ndarray, touch: bool = False) -> np.ndarray:
   """Map bodies to candidate sensor indices within one stage, or use the direct scan."""
   empty = np.empty((mjm.nbody, 0), dtype=np.int32)
-  if ids.size < 3 or mjm.nflex:
+  if ids.size < 3:
     return empty
 
   if touch:

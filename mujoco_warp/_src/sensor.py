@@ -1396,9 +1396,18 @@ def _compute_sensor_pos(
     outputs=[sensordata_out],
   )
 
-  if type_mask & (1 << int(SensorType.CONTACT)):
+  if m.sensor_contact_pos_adr.size and (type_mask & (1 << int(SensorType.CONTACT))):
+    contact_body = _sensor_contact_bodies(m, d)
     _eval_sensor_contact(
-      m, d, m.sensor_contact_pos_adr, m.sensor_contact_pos_bybody, sensor_compute, out_adr, sensordata_out, sensor_active
+      m,
+      d,
+      m.sensor_contact_pos_adr,
+      m.sensor_contact_pos_bybody,
+      contact_body,
+      sensor_compute,
+      out_adr,
+      sensordata_out,
+      sensor_active,
     )
 
 
@@ -2011,7 +2020,10 @@ def _compute_sensor_vel(
     outputs=[sensordata_out],
   )
 
-  if m.nsensortaxel and (type_mask & (1 << int(SensorType.TACTILE))):
+  has_tactile = m.nsensortaxel and (type_mask & (1 << int(SensorType.TACTILE)))
+  has_contact = m.sensor_contact_vel_adr.size and (type_mask & (1 << int(SensorType.CONTACT)))
+  contact_body = _sensor_contact_bodies(m, d) if has_tactile or has_contact else None
+  if has_tactile:
     weld_geom_count = wp.empty((d.nworld, m.ntactileweld), dtype=int)
     weld_geom_list = wp.empty((d.nworld, m.ntactileweld, MJ_MAXCONPAIR), dtype=int)
     nwords = (m.ngeom + 31) // 32
@@ -2030,6 +2042,7 @@ def _compute_sensor_vel(
           d.contact.worldid,
           d.contact.type,
           d.nacon,
+          contact_body,
         ],
         outputs=[weld_geom_seen],
       )
@@ -2089,9 +2102,17 @@ def _compute_sensor_vel(
 
     _run_if_active(m, sensor_active, _run_tactile, type_mask=1 << int(SensorType.TACTILE))
 
-  if type_mask & (1 << int(SensorType.CONTACT)):
+  if has_contact:
     _eval_sensor_contact(
-      m, d, m.sensor_contact_vel_adr, m.sensor_contact_vel_bybody, sensor_compute, out_adr, sensordata_out, sensor_active
+      m,
+      d,
+      m.sensor_contact_vel_adr,
+      m.sensor_contact_vel_bybody,
+      contact_body,
+      sensor_compute,
+      out_adr,
+      sensordata_out,
+      sensor_active,
     )
 
 
@@ -2497,13 +2518,111 @@ def _zero_sensor(
   sensordata_out[worldid, out_adr[worldid % out_adr.shape[0], sensorid]] = 0.0
 
 
+@wp.kernel(enable_backward=False, grid_stride=True)
+def _resolve_contact_bodies(
+  # Model:
+  body_treeid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  flex_dim: wp.array[int],
+  flex_interp: wp.array[int],
+  flex_nodeadr: wp.array[int],
+  flex_nodenum: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_elem: wp.array[int],
+  # Data in:
+  contact_geom_in: wp.array[wp.vec2i],
+  contact_flex_in: wp.array[wp.vec2i],
+  contact_elem_in: wp.array[wp.vec2i],
+  contact_vert_in: wp.array[wp.vec2i],
+  nacon_in: wp.array[int],
+  # Out:
+  contact_body_out: wp.array[wp.vec2i],
+):
+  """Select one representative body per side as in mj_contactBodyId and mj_flexBody."""
+  cid = wp.tid()
+  if cid >= nacon_in[0]:
+    return
+
+  bodies = wp.vec2i()
+  for side in range(2):
+    geom = contact_geom_in[cid][side]
+    if geom >= 0:
+      bodies[side] = geom_bodyid[geom]
+    else:
+      f = contact_flex_in[cid][side]
+      vert = contact_vert_in[cid][side]
+      if flex_interp[f] != 0:
+        start = flex_nodeadr[f]
+        bodies[side] = flex_nodebodyid[start]
+        for i in range(flex_nodenum[f]):
+          body = flex_nodebodyid[start + i]
+          if body_treeid[body] >= 0:
+            bodies[side] = body
+            break
+      elif vert >= 0:
+        bodies[side] = flex_vertbodyid[flex_vertadr[f] + vert]
+      else:
+        count = flex_dim[f] + 1
+        elem = flex_elemdataadr[f] + count * contact_elem_in[cid][side]
+        adr = flex_vertadr[f]
+        bodies[side] = flex_vertbodyid[adr + flex_elem[elem]]
+        for j in range(count):
+          body = flex_vertbodyid[adr + flex_elem[elem + j]]
+          if body_treeid[body] >= 0:
+            bodies[side] = body
+            break
+  contact_body_out[cid] = bodies
+
+
+def _sensor_contact_bodies(m: Model, d: Data):
+  """Resolve flex sides once per stage. Rigid-only models read the geom table directly."""
+  if not m.nflex:
+    return None
+
+  bodies = wp.empty(d.naconmax, dtype=wp.vec2i)
+  wp.launch(
+    _resolve_contact_bodies,
+    dim=d.naconmax,
+    inputs=[
+      m.body_treeid,
+      m.geom_bodyid,
+      m.flex_dim,
+      m.flex_interp,
+      m.flex_nodeadr,
+      m.flex_nodenum,
+      m.flex_vertadr,
+      m.flex_elemdataadr,
+      m.flex_nodebodyid,
+      m.flex_vertbodyid,
+      m.flex_elem,
+      d.contact.geom,
+      d.contact.flex,
+      d.contact.elem,
+      d.contact.vert,
+      d.nacon,
+    ],
+    outputs=[bodies],
+  )
+  return bodies
+
+
 @wp.func
-def _incident_sensor(geom_bodyid: wp.array[int], slot: int, geom: wp.vec2i, bybody: wp.array2d[int]) -> int:
+def _contact_bodies(geom_bodyid: wp.array[int], geom: wp.vec2i, contact_body_in: wp.array[wp.vec2i], cid: int) -> wp.vec2i:
+  if contact_body_in:
+    return contact_body_in[cid]
+  return wp.vec2i(geom_bodyid[geom[0]], geom_bodyid[geom[1]])
+
+
+@wp.func
+def _incident_sensor(slot: int, bodies: wp.vec2i, bybody: wp.array2d[int]) -> int:
   """Return a sensor candidate from one side of a contact, skipping padding and duplicate bodies."""
   width = bybody.shape[1]
   side = slot // width
-  body = geom_bodyid[geom[side]]
-  if side == 1 and body == geom_bodyid[geom[0]]:
+  body = bodies[side]
+  if side == 1 and body == bodies[0]:
     return -1
   return bybody[body, slot % width]
 
@@ -2537,6 +2656,7 @@ def _sensor_touch(deterministic: bool = False):
     efc_force_in: wp.array2d[float],
     nacon_in: wp.array[int],
     # In:
+    contact_body_in: wp.array[wp.vec2i],
     sensor_compute: wp.array2d[bool],
     out_adr: wp.array2d[int],
     # Data out:
@@ -2547,8 +2667,9 @@ def _sensor_touch(deterministic: bool = False):
     if conid >= nacon_in[0]:
       return
 
+    conbody = _contact_bodies(geom_bodyid, contact_geom_in[conid], contact_body_in, conid)
     if sensor_touch_bybody.shape[1]:
-      sensortouchadrid = _incident_sensor(geom_bodyid, sensortouchadrid, contact_geom_in[conid], sensor_touch_bybody)
+      sensortouchadrid = _incident_sensor(sensortouchadrid, conbody, sensor_touch_bybody)
       if sensortouchadrid < 0:
         return
 
@@ -2562,10 +2683,6 @@ def _sensor_touch(deterministic: bool = False):
     bodyid = site_bodyid[objid]
 
     # find contact in sensor zone, add normal force
-
-    # contacting bodies
-    geom = contact_geom_in[conid]
-    conbody = wp.vec2i(geom_bodyid[geom[0]], geom_bodyid[geom[1]])
 
     # select contacts involving sensorized body
     efc_address0 = contact_efc_address_in[conid, 0]
@@ -2622,6 +2739,8 @@ def _mark_tactile_contacts(
   contact_worldid_in: wp.array[int],
   contact_type_in: wp.array[int],
   nacon_in: wp.array[int],
+  # In:
+  contact_body_in: wp.array[wp.vec2i],
   # Out:
   weld_geom_seen_out: wp.array3d[wp.uint32],
 ):
@@ -2632,21 +2751,13 @@ def _mark_tactile_contacts(
     return
 
   contact_geom = contact_geom_in[conid]
-  geom1 = contact_geom[0]
-  geom2 = contact_geom[1]
-
-  # TODO(team): support flex body contacts (MuJoCo C resolves via mj_flexBody).
-  # Flex body contacts have negative geom indices; skip for now.
-  if geom1 < 0 or geom2 < 0:
-    return
-
+  bodies = _contact_bodies(geom_bodyid, contact_geom, contact_body_in, conid)
   worldid = contact_worldid_in[conid]
-  weld1 = body_weldid[geom_bodyid[geom1]]
-  weld2 = body_weldid[geom_bodyid[geom2]]
-
   for side in range(2):
-    weld = weld1 if side == 0 else weld2
-    geom = geom2 if side == 0 else geom1
+    geom = contact_geom[1 - side]
+    if geom < 0:
+      continue
+    weld = body_weldid[bodies[side]]
 
     # Skip bodies without tactile sensors
     tactile_idx = weld_tactile_id[weld]
@@ -2913,6 +3024,7 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     efc_force_in: wp.array2d[float],
     nacon_in: wp.array[int],
     # In:
+    contact_body_in: wp.array[wp.vec2i],
     sensor_contact_adr_in: wp.array[int],
     sensor_contact_bybody: wp.array2d[int],
     sensor_compute: wp.array2d[bool],
@@ -2931,8 +3043,10 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     if not (contact_type_in[contactid] & ContactType.CONSTRAINT):
       return
 
+    geom = contact_geom_in[contactid]
+    bodies = _contact_bodies(geom_bodyid, geom, contact_body_in, contactid)
     if sensor_contact_bybody.shape[1]:
-      contactsensorid = _incident_sensor(geom_bodyid, contactsensorid, contact_geom_in[contactid], sensor_contact_bybody)
+      contactsensorid = _incident_sensor(contactsensorid, bodies, sensor_contact_bybody)
       if contactsensorid < 0:
         return
 
@@ -2964,11 +3078,10 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
       dir = 1.0
     else:
       # contact information
-      geom = contact_geom_in[contactid]
       geom1 = geom[0]
       geom2 = geom[1]
-      body1 = geom_bodyid[geom1]
-      body2 = geom_bodyid[geom2]
+      body1 = bodies[0]
+      body2 = bodies[1]
 
       # check match of sensor objects with contact objects
       match11 = _check_match(body_parentid, body1, geom1, objtype, objid)
@@ -3340,6 +3453,7 @@ def _eval_sensor_contact(
   d: Data,
   sensor_contact_adr: wp.array[int],
   sensor_contact_bybody: wp.array2d[int],
+  contact_body: Optional[wp.array],
   sensor_compute: wp.array2d[bool],
   out_adr: wp.array2d[int],
   sensordata_out: wp.array2d[float],
@@ -3387,6 +3501,7 @@ def _eval_sensor_contact(
         d.contact.adhesion,
         d.efc.force,
         d.nacon,
+        contact_body,
         sensor_contact_adr,
         sensor_contact_bybody,
         sensor_compute,
@@ -3453,7 +3568,10 @@ def _compute_sensor_acc(
   cfrc_body: Optional[wp.array] = None,
   type_mask: int = ~0,
 ):
-  if m.sensor_touch_adr.size > 0 and (type_mask & (1 << int(SensorType.TOUCH))):
+  has_touch = m.sensor_touch_adr.size > 0 and (type_mask & (1 << int(SensorType.TOUCH)))
+  has_contact = m.sensor_contact_acc_adr.size and (type_mask & (1 << int(SensorType.CONTACT)))
+  contact_body = _sensor_contact_bodies(m, d) if has_touch or has_contact else None
+  if has_touch:
 
     def _run_touch():
       wp.launch(
@@ -3484,6 +3602,7 @@ def _compute_sensor_acc(
           d.contact.worldid,
           d.efc.force,
           d.nacon,
+          contact_body,
           sensor_compute,
           out_adr,
         ],
@@ -3506,9 +3625,17 @@ def _compute_sensor_acc(
 
     _run_if_active(m, sensor_active, _run_touch, sensor_ids=m.sensor_touch_adr)
 
-  if type_mask & (1 << int(SensorType.CONTACT)):
+  if has_contact:
     _eval_sensor_contact(
-      m, d, m.sensor_contact_acc_adr, m.sensor_contact_acc_bybody, sensor_compute, out_adr, sensordata_out, sensor_active
+      m,
+      d,
+      m.sensor_contact_acc_adr,
+      m.sensor_contact_acc_bybody,
+      contact_body,
+      sensor_compute,
+      out_adr,
+      sensordata_out,
+      sensor_active,
     )
 
   if not skip_rne_postconstraint:
