@@ -19,6 +19,9 @@ from typing import Optional, Tuple
 import warp as wp
 
 from mujoco_warp._src import math
+from mujoco_warp._src.binned import bin_add
+from mujoco_warp._src.binned import bin_value
+from mujoco_warp._src.block_cholesky import ctz64
 from mujoco_warp._src.collision_primitive_core import tri_weights
 from mujoco_warp._src.math import motion_cross
 from mujoco_warp._src.types import MJ_MAXVAL
@@ -1046,53 +1049,104 @@ def _apply_ft_gather(
     qfrc_out[worldid, dofid] = accumul
 
 
-@cache_kernel
-def _apply_ft_scatter(nv: int, deterministic: bool = False):
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = nv
+@wp.kernel
+def _wrench_mask(
+  # In:
+  ft_in: wp.array2d[wp.spatial_vector],
+  # Out:
+  mask_out: wp.array2d[wp.uint32],
+):
+  worldid, bodyid = wp.tid()
+  if ft_in[worldid, bodyid] == wp.spatial_vector():
+    return
+  wp.atomic_or(mask_out[worldid], bodyid >> 5, wp.uint32(1) << wp.uint32(bodyid & 31))
 
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
-    # Model:
-    body_rootid: wp.array[int],
-    body_weldid: wp.array[int],
-    body_dofnum: wp.array[int],
-    body_dofadr: wp.array[int],
-    dof_parentid: wp.array[int],
-    # Data in:
-    xipos_in: wp.array2d[wp.vec3],
-    subtree_com_in: wp.array2d[wp.vec3],
-    cdof_in: wp.array2d[wp.spatial_vector],
-    # In:
-    ft_in: wp.array2d[wp.spatial_vector],
-    # Out:
-    qfrc_out: wp.array2d[float],
-  ):
-    worldid, bodyid = wp.tid()
 
-    # J' ft over the ancestor dofs of bodies with a wrench
-    ft = ft_in[worldid, bodyid]
-    if ft == wp.spatial_vector():
-      return
-    weldid = body_weldid[bodyid]
-    dofnum = body_dofnum[weldid]
-    if dofnum == 0:
-      return
+@wp.kernel
+def _apply_ft_masked(
+  # Model:
+  body_rootid: wp.array[int],
+  dof_bodyid: wp.array[int],
+  body_subtreenum: wp.array[int],
+  # Data in:
+  xipos_in: wp.array2d[wp.vec3],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  ft_in: wp.array2d[wp.spatial_vector],
+  mask_in: wp.array2d[wp.uint32],
+  flg_add: bool,
+  # Out:
+  qfrc_out: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  first = dof_bodyid[dofid]
+  end = first + body_subtreenum[first]
+  subtree_com = subtree_com_in[worldid, body_rootid[first]]
+  cdof = cdof_in[worldid, dofid]
+  total = wp.vec4l()
 
-    force = wp.spatial_top(ft)
-    offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
-    torque = wp.spatial_bottom(ft) + wp.cross(offset, force)
+  # Each dof has one writer. Visit only nonzero wrenches, in depth-first body order.
+  for word in range(first >> 5, (end + 31) >> 5):
+    bits = mask_in[worldid, word]
+    if word == first >> 5:
+      bits = bits & (wp.uint32(0xFFFFFFFF) << wp.uint32(first & 31))
+    if word == (end - 1) >> 5:
+      bits = bits & (wp.uint32(0xFFFFFFFF) >> wp.uint32(31 - ((end - 1) & 31)))
+    while bits != wp.uint32(0):
+      bodyid = (word << 5) + ctz64(wp.uint64(bits))
+      bits = bits & (bits - wp.uint32(1))
+      ft = ft_in[worldid, bodyid]
+      force = wp.spatial_top(ft)
+      offset = xipos_in[worldid, bodyid] - subtree_com
+      torque = wp.spatial_bottom(ft) + wp.cross(offset, force)
+      total = bin_add(total, wp.dot(wp.spatial_bottom(cdof), force) + wp.dot(wp.spatial_top(cdof), torque))
 
-    dofid = body_dofadr[weldid] + dofnum - 1
-    while dofid >= 0:
-      cdof = cdof_in[worldid, dofid]
-      qfrc = wp.dot(wp.spatial_bottom(cdof), force) + wp.dot(wp.spatial_top(cdof), torque)
-      wp.atomic_add(qfrc_out[worldid], dofid, qfrc)
-      dofid = dof_parentid[dofid]
+  value = bin_value(total)
+  if flg_add:
+    value += qfrc_out[worldid, dofid]
+  qfrc_out[worldid, dofid] = value
 
-  return kernel
+
+@wp.kernel(module="unique", enable_backward=False)
+def _apply_ft_scatter(
+  # Model:
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  dof_parentid: wp.array[int],
+  # Data in:
+  xipos_in: wp.array2d[wp.vec3],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  ft_in: wp.array2d[wp.spatial_vector],
+  # Out:
+  qfrc_out: wp.array2d[float],
+):
+  worldid, bodyid = wp.tid()
+
+  # J' ft over the ancestor dofs of bodies with a wrench
+  ft = ft_in[worldid, bodyid]
+  if ft == wp.spatial_vector():
+    return
+  weldid = body_weldid[bodyid]
+  dofnum = body_dofnum[weldid]
+  if dofnum == 0:
+    return
+
+  force = wp.spatial_top(ft)
+  offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
+  torque = wp.spatial_bottom(ft) + wp.cross(offset, force)
+
+  dofid = body_dofadr[weldid] + dofnum - 1
+  while dofid >= 0:
+    cdof = cdof_in[worldid, dofid]
+    qfrc = wp.dot(wp.spatial_bottom(cdof), force) + wp.dot(wp.spatial_top(cdof), torque)
+    # Deterministic launches gather in body order instead.
+    wp.atomic_add(qfrc_out[worldid], dofid, qfrc)  # kernel_analyzer: ignore[atomic]
+    dofid = dof_parentid[dofid]
 
 
 def apply_ft(
@@ -1109,12 +1163,24 @@ def apply_ft(
     )
     return
 
+  if m.opt.deterministic & DeterminismType.ATOMICS:
+    # Recording a deterministic scatter reserves nv entries per body even for all-zero forces.
+    # A bit per body suffices to gather the same contributions without floating-point atomics.
+    mask = wp.zeros((d.nworld, (m.nbody + 31) // 32), dtype=wp.uint32)
+    wp.launch(_wrench_mask, dim=(d.nworld, m.nbody), inputs=[ft], outputs=[mask])
+    wp.launch(
+      _apply_ft_masked,
+      dim=(d.nworld, m.nv),
+      inputs=[m.body_rootid, m.dof_bodyid, m.body_subtreenum, d.xipos, d.subtree_com, d.cdof, ft, mask, flg_add],
+      outputs=[qfrc],
+    )
+    return
+
   # sparse wrenches: a thread per body scatters to its ancestor dofs, zero wrenches cost one load
   if not flg_add:
     qfrc.zero_()
-  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
-    _apply_ft_scatter(m.nv if det_atomics else 0, det_atomics),
+    _apply_ft_scatter,
     dim=(d.nworld, m.nbody),
     inputs=[m.body_rootid, m.body_weldid, m.body_dofnum, m.body_dofadr, m.dof_parentid, d.xipos, d.subtree_com, d.cdof, ft],
     outputs=[qfrc],

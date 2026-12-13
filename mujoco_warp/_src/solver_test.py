@@ -2029,8 +2029,9 @@ class SolverTest(parameterized.TestCase):
     ("max3", (3,)),
     ("max4_mixed", (3, 4)),
     ("max6_mixed", (3, 4, 6)),
+    ("max6_ordered", (3, 4, 6), True),
   )
-  def test_solve_elliptic_sparse_diagonal_inertia(self, condims):
+  def test_solve_elliptic_sparse_diagonal_inertia(self, condims, deterministic=False):
     """Fused sparse cone blocks match the reference Hessian and solve."""
     n = 12  # 72 dofs -> sparse path
     bodies = "".join(
@@ -2050,6 +2051,7 @@ class SolverTest(parameterized.TestCase):
     mjm, mjd, m, _ = test_data.fixture(xml=xml)
     self.assertTrue(m.is_sparse)
 
+    m.opt.deterministic = deterministic
     mjd.qvel[0::6] = 1.5  # slide -> cone middle zone
     mujoco.mj_forward(mjm, mjd)
     self.assertGreater(mjd.nefc, 0)
@@ -3300,6 +3302,66 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(active[4], 1)
     self.assertTrue(np.all(np.isfinite(res[4])))
 
+  @parameterized.product(nworld=(1, 2), count=(3, 9, 24))
+  def test_ordered_sparse_hessian(self, nworld, count):
+    """Full and signed incremental updates have overlapping rows wider than one warp's triangle."""
+    # Exercise one tile, multiple tiles and the large-system fallback.
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton" jacobian="sparse" cone="pyramidal"/>
+        <worldbody>
+          <geom type="plane" size="5 5 .1"/>
+          <replicate count="{count}" offset=".195 0 0">
+            <body pos="0 0 .095">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" mass="1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      njmax=40 * count,
+    )
+    m.opt.deterministic = types.DeterminismType.ATOMICS
+    ctx = solver.create_solver_context(m, d)
+    ctx.done.fill_(False)
+    ctx.grad.zero_()
+    nrow = int(d.nefc.numpy()[0])
+    self.assertGreater(nrow, 32)
+    self.assertEqual(d.efc.J_rownnz.numpy().max(), 12)
+    matrix = np.empty((m.nv, m.nv))
+    mujoco.mj_fullM(mjm, mjd, matrix)
+    jac = np.zeros((nrow, m.nv))
+    cols = d.efc.J_colind.numpy()[0, 0]
+    values = d.efc.J.numpy()[0, 0]
+    for i, (adr, count) in enumerate(zip(d.efc.J_rowadr.numpy()[0, :nrow], d.efc.J_rownnz.numpy()[0, :nrow])):
+      jac[i, cols[adr : adr + count]] = values[adr : adr + count]
+
+    rng = np.random.default_rng(7)
+    weight = rng.uniform(0.1, 0.5, size=d.efc.D.shape).astype(np.float32)
+    d.efc.D.assign(weight)
+    active = rng.random(d.efc.state.shape) < 0.5
+    changed = np.zeros(ctx.quad_changed_ids.shape, dtype=np.int32)
+    changed[:, :nrow] = np.arange(nrow)[::-1]
+    ctx.quad_changed_ids.assign(changed)
+    ctx.quad_changed_count.fill_(nrow)
+    for incremental in (False, True):
+      if incremental:
+        active = ~active
+      d.efc.state.assign(np.where(active, types.ConstraintState.QUADRATIC, types.ConstraintState.SATISFIED).astype(np.int32))
+      if incremental:
+        solver._update_h_incremental(m, d, ctx)
+      else:
+        ctx.h.fill_(wp.inf)
+        solver.solve_hessian(m, d, ctx)
+      h = ctx.h.numpy()
+      for w in range(nworld):
+        diagonal = weight[w, :nrow] * active[w, :nrow]
+        expected = matrix + (jac.T * diagonal) @ jac
+        np.testing.assert_allclose(np.triu(h[w, : m.nv, : m.nv]), np.triu(expected), rtol=1e-5, atol=3e-6)
+
   def test_incremental_vs_full_hessian(self):
     """Tests that incremental Hessian updates produce same result as full recomputation."""
     total_any_changes = False
@@ -3688,6 +3750,58 @@ class SolverTest(parameterized.TestCase):
     ctx.quad_changed_count.assign(counts)
     solver._update_gradient_incremental(m, d, ctx)
     _check_h(state)
+
+  @parameterized.product(nworld=(1, 2), algorithm=("Newton", "CG"))
+  def test_ordered_sparse_constraint_force(self, nworld, algorithm):
+    """Overlapping rows, DOF friction and a Jacobian wider than one warp."""
+    link = '<body pos="0 0 .001"><joint armature=".5"/><geom size=".01" contype="0" conaffinity="0"/>'
+    child = '<body><geom type="box" size=".1 .1 .1" condim="6"/></body>'
+    child = link * 36 + child + "</body>" * 36
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="{algorithm}" jacobian="sparse" cone="pyramidal"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <!-- Start the active chain just before the 256-column tile boundary. -->
+          <replicate count="42" offset=".01 0 0">
+            <body pos="0 0 1"><freejoint/><geom size=".001" contype="0" conaffinity="0"/></body>
+          </replicate>
+          <body pos="0 0 .055">
+            <joint type="slide" frictionloss="1"/>
+            <geom size=".01" contype="0" conaffinity="0"/>
+            {child}
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      njmax=128,
+    )
+    self.assertGreater(int(d.efc.J_rownnz.numpy().max()), 32)
+    self.assertGreater(mjd.nefc, 32)
+    m.opt.deterministic = types.DeterminismType.ATOMICS
+    ctx = solver.create_solver_context(m, d)
+    ctx.done.fill_(False)
+    with wp.ScopedCapture() as capture:
+      solver._update_qfrc_constraint(m, d, ctx)
+
+    rng = np.random.default_rng(26)
+    for density in (0.0, 0.1, 1.0):
+      forces = rng.normal(size=d.efc.force.shape).astype(np.float32)
+      forces[rng.random(forces.shape) >= density] = 0.0
+      d.efc.force.assign(forces)
+      expected = np.zeros((nworld, m.nv))
+      for w in range(nworld):
+        mujoco.mj_mulJacTVec(mjm, mjd, expected[w], forces[w, : mjd.nefc])
+      for repeat in range(2):
+        d.qfrc_constraint.fill_(wp.inf)
+        wp.capture_launch(capture.graph)
+        if repeat == 0:
+          ref = d.qfrc_constraint.numpy().copy()
+          np.testing.assert_allclose(ref, expected, atol=1e-5, rtol=1e-5)
+        else:
+          self.assertEqual(d.qfrc_constraint.numpy().tobytes(), ref.tobytes())
 
   def test_qfrc_constraint_early_convergence(self):
     """Sparse qfrc_constraint must survive for a world that converges before the batch.

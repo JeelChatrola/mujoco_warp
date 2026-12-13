@@ -28,6 +28,8 @@ from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
+from mujoco_warp._src.binned import bin_add
+from mujoco_warp._src.binned import bin_value
 from mujoco_warp._src.block_cholesky import clz64
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_factorize_solve_func
@@ -3147,12 +3149,71 @@ def _scatter_qfrc_blocks():
   return scatter
 
 
+_FORCE_BINS = 256
+_ForceBins = wp.tile(dtype=wp.vec4l, shape=(_FORCE_BINS,))
+
+
+@wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
+def _put_force(t: _ForceBins, i: int, v: wp.vec4l): ...
+
+
+@wp.func_native(snippet="return t.data(wp::tile_coord(i));")
+def _get_force(t: _ForceBins, i: int) -> wp.vec4l: ...
+
+
+@wp.func
+def _write_constraint_force(
+  # In:
+  sums: _ForceBins,
+  worldid: int,
+  tid: int,
+  # Data out:
+  qfrc_constraint_out: wp.array2d[float],
+):
+  start = (tid // wp.block_dim()) * wp.static(_FORCE_BINS)
+  size = wp.min(wp.static(_FORCE_BINS), qfrc_constraint_out.shape[1] - start)
+  for col in range(tid % wp.block_dim(), size, wp.block_dim()):
+    qfrc_constraint_out[worldid, start + col] = qfrc_constraint_out[worldid, start + col] + bin_value(_get_force(sums, col))
+
+
+@wp.func
+def _add_constraint_force(
+  # Data in:
+  efc_J_rownnz_in: wp.array2d[int],
+  efc_J_rowadr_in: wp.array2d[int],
+  efc_J_colind_in: wp.array3d[int],
+  efc_J_in: wp.array3d[float],
+  efc_force_in: wp.array2d[float],
+  # In:
+  worldid: int,
+  tid: int,
+  head: int,
+  nrow: int,
+  # Out:
+  bins_out: _ForceBins,
+):
+  # Each column appears once in the shared support of these consecutive rows.
+  width = efc_J_rownnz_in[worldid, head]
+  adr = efc_J_rowadr_in[worldid, head]
+  start = (tid // wp.block_dim()) * wp.static(_FORCE_BINS)
+  for col in range(tid % wp.block_dim(), width, wp.block_dim()):
+    sparseid = adr + col
+    dofid = efc_J_colind_in[worldid, 0, sparseid] - start
+    if dofid < 0 or dofid >= wp.static(_FORCE_BINS):
+      continue
+    value = float(0.0)
+    for row in range(nrow):
+      value += efc_J_in[worldid, 0, sparseid + row * width] * efc_force_in[worldid, head + row]
+    _put_force(bins_out, dofid, bin_add(_get_force(bins_out, dofid), value))
+  # A subsequent constraint can write the same dof from another lane.
+  tile_sync()
+
+
 @cache_kernel
-def _update_constraint_init_qfrc_constraint_blocks(block_dim: int, max_records: int = 0, deterministic: bool = False):
+def _update_constraint_init_qfrc_constraint_blocks(block_dim: int, deterministic: bool = False):
   module_options = {"enable_backward": False, "block_dim": block_dim}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
   scatter = _scatter_qfrc_blocks()
 
   # bound registers to fit block_dim when launching larger than the block_dim=32 occupancy probe
@@ -3182,30 +3243,55 @@ def _update_constraint_init_qfrc_constraint_blocks(block_dim: int, max_records: 
     if state_changed_count_in[worldid] == 0:
       return
 
-    scatter(
-      efc_jtdaj_adr_in,
-      efc_jtdaj_nrow_in,
-      efc_jtdaj_nblock_in,
-      efc_J_rownnz_in,
-      efc_J_rowadr_in,
-      efc_J_colind_in,
-      efc_J_in,
-      efc_force_in,
-      njmax_in,
-      worldid,
-      tid,
-      qfrc_constraint_out,
-    )
+    if wp.static(deterministic):
+      partial = wp.tile_zeros(shape=(wp.static(_FORCE_BINS),), dtype=wp.vec4l, storage="shared")
+      for blockid in range(wp.min(efc_jtdaj_nblock_in[worldid], njmax_in)):
+        head = efc_jtdaj_adr_in[worldid, blockid]
+        nrow = efc_jtdaj_nrow_in[worldid, blockid]
+        active = bool(False)
+        for r in range(nrow):
+          if efc_force_in[worldid, head + r] != 0.0:
+            active = True
+            break
+        if not active:
+          continue
+        _add_constraint_force(
+          efc_J_rownnz_in,
+          efc_J_rowadr_in,
+          efc_J_colind_in,
+          efc_J_in,
+          efc_force_in,
+          worldid,
+          tid,
+          head,
+          nrow,
+          partial,
+        )
+      _write_constraint_force(partial, worldid, tid, qfrc_constraint_out)
+    else:
+      scatter(
+        efc_jtdaj_adr_in,
+        efc_jtdaj_nrow_in,
+        efc_jtdaj_nblock_in,
+        efc_J_rownnz_in,
+        efc_J_rowadr_in,
+        efc_J_colind_in,
+        efc_J_in,
+        efc_force_in,
+        njmax_in,
+        worldid,
+        tid,
+        qfrc_constraint_out,
+      )
 
   return kernel
 
 
 @cache_kernel
-def _update_constraint_init_qfrc_constraint_sparse(max_records: int, deterministic: bool = False):
+def _update_constraint_init_qfrc_constraint_sparse(deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -3232,17 +3318,27 @@ def _update_constraint_init_qfrc_constraint_sparse(max_records: int, determinist
     if state_changed_count_in[worldid] == 0:
       return
 
-    for efcid in range(tid, wp.min(nefc_in[worldid], njmax_in), efc_stride):
-      force = efc_force_in[worldid, efcid]
-      if force == 0.0:
-        continue
+    if wp.static(deterministic):
+      partial = wp.tile_zeros(shape=(wp.static(_FORCE_BINS),), dtype=wp.vec4l, storage="shared")
+      for row in range(wp.min(nefc_in[worldid], njmax_in)):
+        if efc_force_in[worldid, row] != 0.0:
+          _add_constraint_force(
+            efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, efc_force_in, worldid, tid, row, 1, partial
+          )
+      _write_constraint_force(partial, worldid, tid, qfrc_constraint_out)
+    else:
+      for efcid in range(tid, wp.min(nefc_in[worldid], njmax_in), efc_stride):
+        force = efc_force_in[worldid, efcid]
+        if force == 0.0:
+          continue
 
-      rownnz = efc_J_rownnz_in[worldid, efcid]
-      rowadr = efc_J_rowadr_in[worldid, efcid]
-      for i in range(rownnz):
-        sparseid = rowadr + i
-        colind = efc_J_colind_in[worldid, 0, sparseid]
-        wp.atomic_add(qfrc_constraint_out[worldid], colind, efc_J_in[worldid, 0, sparseid] * force)
+        rownnz = efc_J_rownnz_in[worldid, efcid]
+        rowadr = efc_J_rowadr_in[worldid, efcid]
+        for i in range(rownnz):
+          sparseid = rowadr + i
+          colind = efc_J_colind_in[worldid, 0, sparseid]
+          value = efc_J_in[worldid, 0, sparseid] * force
+          wp.atomic_add(qfrc_constraint_out[worldid], colind, value)  # kernel_analyzer: ignore[atomic]
 
   return kernel
 
@@ -3698,8 +3794,53 @@ def _update_gradient_h_incremental(
       ctx_h_out[worldid, row, col] += delta
 
 
+# Split the upper triangle into 32 KiB tiles. On large systems, visiting all
+# groups for each tile costs more than a single pass in constraint order.
+_H_BINS = 1024
+_MAX_BINNED_NV = 128
+_HBins = wp.tile(dtype=wp.vec4l, shape=(_H_BINS,))
+
+
+@wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
+def _put_h(t: _HBins, i: int, v: wp.vec4l): ...
+
+
+@wp.func_native(snippet="return t.data(wp::tile_coord(i));")
+def _get_h(t: _HBins, i: int) -> wp.vec4l: ...
+
+
+@wp.func
+def _add_h(sums: _HBins, slot: int, worldid: int, row: int, col: int, h: float, h_out: wp.array3d[float]):
+  if h_out.shape[1] > wp.static(_MAX_BINNED_NV):
+    h_out[worldid, row, col] = h_out[worldid, row, col] + h
+    return
+  # Store the upper triangle by column, with no space for unused entries.
+  pos = col * (col + 1) // 2 + row - slot * wp.static(_H_BINS)
+  if pos >= 0 and pos < wp.static(_H_BINS):
+    _put_h(sums, pos, bin_add(_get_h(sums, pos), h))
+
+
+@wp.func
+def _flush_h(sums: _HBins, lane: int, slot: int, worldid: int, h_out: wp.array3d[float]):
+  if h_out.shape[1] > wp.static(_MAX_BINNED_NV):
+    return
+  for idx in range(lane, wp.static(_H_BINS), wp.block_dim()):
+    bins = _get_h(sums, idx)
+    if bins[0] != wp.int64(0):
+      key = slot * wp.static(_H_BINS) + idx
+      col = int((wp.sqrt(float(8 * key + 1)) - 1.0) * 0.5)
+      row = key - col * (col + 1) // 2
+      h_out[worldid, row, col] = h_out[worldid, row, col] + bin_value(bins)
+
+
+def _h_slots(m: types.Model) -> int:
+  if m.nv_pad > _MAX_BINNED_NV:
+    return 1
+  return ceil((m.nv * (m.nv + 1) // 2) / _H_BINS)
+
+
 @functools.lru_cache(maxsize=None)
-def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
+def _update_gradient_h_incremental_sparse_func(permuted: bool = False, ordered: bool = False):
   PERMUTED = permuted
 
   @wp.func
@@ -3729,8 +3870,18 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
     entries (same sqrt triangular-number decode as JTDACJ_sparse), replacing the
     serial nnz^2 loop that dominated this kernel.
     """
+    lanes = wp.block_dim() if wp.static(ordered) else wp.static(JTDAJ_THREADS_PER_GROUP)
     n_changes = quad_changed_count_in[worldid]
-    for change_idx in range(slot, n_changes, slots_per_world):
+    if wp.static(ordered):
+      if n_changes == 0:
+        return
+      sums = wp.tile_zeros(shape=(wp.static(_H_BINS),), dtype=wp.vec4l, storage="shared")
+      first = int(0)
+      inc = int(1)
+    else:
+      first = slot
+      inc = slots_per_world
+    for change_idx in range(first, n_changes, inc):
       efcid = quad_changed_ids_in[worldid, change_idx]
       D = efc_D_in[worldid, efcid]
       sign = float(0.0)
@@ -3743,7 +3894,7 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
       rowadr = efc_J_rowadr_in[worldid, efcid]
       n_entries = rownnz * (rownnz + 1) // 2
 
-      for entry in range(lane, n_entries, wp.static(JTDAJ_THREADS_PER_GROUP)):
+      for entry in range(lane, n_entries, lanes):
         ii = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
         jj = entry - ii * (ii + 1) // 2
         Ji = efc_J_in[worldid, 0, rowadr + ii]
@@ -3755,21 +3906,26 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
           if wp.static(PERMUTED):
             colindi = h_perm[colindi]
             colindj = h_perm[colindj]
-          # the calling kernel's module options decide determinism
           hrow = wp.min(colindi, colindj)
           hcol = wp.max(colindi, colindj)
-          wp.atomic_add(ctx_h_out[worldid, hrow], hcol, h)  # kernel_analyzer: ignore[atomic]
+          if wp.static(ordered):
+            _add_h(sums, slot, worldid, hrow, hcol, h, ctx_h_out)
+          else:
+            wp.atomic_add(ctx_h_out[worldid, hrow], hcol, h)  # kernel_analyzer: ignore[atomic]
+      if wp.static(ordered):
+        tile_sync()
+    if wp.static(ordered):
+      _flush_h(sums, lane, slot, worldid, ctx_h_out)
 
   return update_gradient_h_incremental_sparse_fn
 
 
 @cache_kernel
-def _update_gradient_h_incremental_sparse(max_records: int = 0, permuted: bool = False, deterministic: bool = False):
+def _update_gradient_h_incremental_sparse(permuted: bool = False, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
-  update_gradient_h_incremental_sparse_fn = _update_gradient_h_incremental_sparse_func(permuted)
+  update_gradient_h_incremental_sparse_fn = _update_gradient_h_incremental_sparse_func(permuted, deterministic)
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -3872,13 +4028,15 @@ def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | Invers
 
 def _update_qfrc_constraint_rows(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, changed: wp.array):
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  # a deterministic launch gives each thread one row, which adds one record per non-zero
-  max_records = min(m.nv, m.max_efc_J_rownnz) if det_atomics else 0
-  kernel = _update_constraint_init_qfrc_constraint_sparse(max_records, det_atomics)
-  efc_stride = d.njmax if det_atomics else efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel)
+  kernel = _update_constraint_init_qfrc_constraint_sparse(det_atomics)
+  if det_atomics:
+    efc_stride = 32 if d.qacc.device.is_cuda else 1
+  else:
+    efc_stride = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel)
   wp.launch(
     kernel,
-    dim=(d.nworld, efc_stride),
+    dim=(d.nworld, efc_stride * (ceil(m.nv / _FORCE_BINS) if det_atomics else 1)),
+    block_dim=efc_stride if det_atomics else 0,
     inputs=[
       d.nefc,
       d.efc.J_rownnz,
@@ -3898,18 +4056,17 @@ def _update_qfrc_constraint_rows(m: types.Model, d: types.Data, ctx: SolverConte
 def _update_qfrc_constraint_blocks(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, changed: wp.array):
   device = d.qacc.device
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  # one thread block per world, sized for a single resident wave: more waves only add scan barriers
+  # Each ordered block owns up to _FORCE_BINS consecutive dofs of its world.
   block_dim = 1
-  if device.is_cuda:
-    # probe at block_dim=32; the launch kernel caps registers to fit block_dim via launch_bounds
-    probe = _update_constraint_init_qfrc_constraint_blocks(32, 1 if det_atomics else 0, det_atomics)
+  if device.is_cuda and det_atomics:
+    block_dim = 32
+  elif device.is_cuda:
+    probe = _update_constraint_init_qfrc_constraint_blocks(32, False)
     block_size, _ = wp.get_suggested_block_size(probe, device)
     block_dim = max(1, min(block_size, efc_threads_per_world(d.nworld, d.njmax, device, probe, num_waves=1)))
-  # a pass gives each thread at most one block's worth of columns
-  max_records = ceil(d.njmax / block_dim) * m.max_efc_J_rownnz if det_atomics else 0
   wp.launch(
-    _update_constraint_init_qfrc_constraint_blocks(block_dim, max_records, det_atomics),
-    dim=(d.nworld, block_dim),
+    _update_constraint_init_qfrc_constraint_blocks(block_dim, det_atomics),
+    dim=(d.nworld, block_dim * (ceil(m.nv / _FORCE_BINS) if det_atomics else 1)),
     inputs=[
       d.efc.jtdaj_adr,
       d.efc.jtdaj_nrow,
@@ -7518,6 +7675,7 @@ def JTDACJ_sparse(
   module_options = {"enable_backward": False, "block_dim": block_dim}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    # The world solve needs no records. Tile-pool scatters still use atomic additions.
     module_options["deterministic_max_records"] = max_records
 
   curvature_terms, hessian_entry = elliptic_curvature_funcs(MAX_CONDIM, IS_DISCRETE)
@@ -7551,14 +7709,23 @@ def JTDACJ_sparse(
   ):
     """J'DJ and cone curvature of sparse constraint blocks (pool: into island groups' blocks)."""
     worldid, slot, lane = wp.tid()
-    if wp.static(ELLIPTIC):
+    if wp.static(ELLIPTIC or deterministic):
       lanes = wp.block_dim()
     else:
       lanes = wp.static(JTDAJ_THREADS_PER_GROUP)
     if ctx_done_in[worldid]:
       return
     count = efc_jtdaj_nblock_in[worldid]
-    for groupid in range(slot, count, groups_per_world):
+    if wp.static(deterministic):
+      if count == 0:
+        return
+      sums = wp.tile_zeros(shape=(wp.static(_H_BINS),), dtype=wp.vec4l, storage="shared")
+      first = int(0)
+      inc = int(1)
+    else:
+      first = slot
+      inc = groups_per_world
+    for groupid in range(first, count, inc):
       head_row = efc_jtdaj_adr_in[worldid, groupid]
       block_rows = efc_jtdaj_nrow_in[worldid, groupid]
       head_adr = efc_J_rowadr_in[worldid, head_row]
@@ -7635,7 +7802,16 @@ def JTDACJ_sparse(
           if wp.static(PERMUTED):
             dof_row = h_perm[dof_row]
             dof_col = h_perm[dof_col]
-          wp.atomic_add(h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), hval)
+          row, col = wp.min(dof_row, dof_col), wp.max(dof_row, dof_col)
+          if wp.static(deterministic):
+            _add_h(sums, slot, worldid, row, col, hval, h_out)
+          else:
+            wp.atomic_add(h_out[worldid, row], col, hval)
+      if wp.static(deterministic):
+        # Finish this group before the next group can touch the same entries.
+        tile_sync()
+    if wp.static(deterministic):
+      _flush_h(sums, lane, slot, worldid, h_out)
 
   return kernel
 
@@ -8044,16 +8220,13 @@ def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
     max_condim = 3
     if elliptic and m.nmaxcondim > 3:
       max_condim = int(m.nmaxcondim)
-    threads_per_group = 1 if elliptic and wp.get_device().is_cpu else JTDAJ_THREADS_PER_GROUP
-    block_dim = threads_per_group if elliptic else m.block_dim.update_gradient_JTDAJ_sparse
-    jtdaj_kernel = JTDACJ_sparse(cone, max_condim, block_dim, 0, 0, is_discrete, permuted)
-    groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
-    if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
-      # a group adds the upper triangle over its row support, not over all dofs
-      support = m.max_efc_J_rownnz
-      entries_per_lane = ceil((support * (support + 1) // 2) / threads_per_group)
-      max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
-      jtdaj_kernel = JTDACJ_sparse(cone, max_condim, block_dim, 0, max_records, is_discrete, permuted, True)
+    det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+    # Each deterministic block owns a disjoint part of the upper triangle.
+    # Entries within one group are unique, but consecutive groups can overlap.
+    threads_per_group = 1 if (elliptic or det_atomics) and wp.get_device().is_cpu else JTDAJ_THREADS_PER_GROUP
+    block_dim = threads_per_group if elliptic or det_atomics else m.block_dim.update_gradient_JTDAJ_sparse
+    jtdaj_kernel = JTDACJ_sparse(cone, max_condim, block_dim, 0, 0, is_discrete, permuted, det_atomics)
+    groups_per_world = _h_slots(m) if det_atomics else jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
     jtdaj_inputs = [
       m.opt.impratio_invsqrt,
       m.h_perm,
@@ -8125,16 +8298,13 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
   if m.is_sparse:
     permuted = _use_h_perm(m)
-    inc_kernel = _update_gradient_h_incremental_sparse(0, permuted, False)
-    slots = jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
-    if det_atomics:
-      support = m.max_efc_J_rownnz
-      entries_per_lane = ceil((support * (support + 1) // 2) / JTDAJ_THREADS_PER_GROUP)
-      max_records = ceil(ctx.quad_changed_ids.shape[1] / slots) * entries_per_lane
-      inc_kernel = _update_gradient_h_incremental_sparse(max_records, permuted, True)
+    inc_kernel = _update_gradient_h_incremental_sparse(permuted, det_atomics)
+    slots = _h_slots(m) if det_atomics else jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
+    lanes = 1 if det_atomics and wp.get_device().is_cpu else JTDAJ_THREADS_PER_GROUP
     wp.launch(
       inc_kernel,
-      dim=(d.nworld, slots, JTDAJ_THREADS_PER_GROUP),
+      dim=(d.nworld, slots, lanes),
+      block_dim=lanes if det_atomics else 0,
       inputs=[
         m.h_perm,
         d.efc.J_rownnz,

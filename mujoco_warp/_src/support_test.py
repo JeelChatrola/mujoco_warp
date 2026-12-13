@@ -349,8 +349,10 @@ class SupportTest(parameterized.TestCase):
       mujoco.mj_applyFT(mjm, mjd, xfrc[i, :3], xfrc[i, 3:], mjd.xipos[i], i, qfrc_expected)
     np.testing.assert_almost_equal(qfrc.numpy()[0], qfrc_expected, 6)
 
-  @parameterized.product(nworld=(1, 2), flg_add=(False, True), zero_force=(False, True), sparse=(False, True))
-  def test_apply_ft_subtrees(self, nworld, flg_add, zero_force, sparse):
+  @parameterized.product(
+    nworld=(1, 2), flg_add=(False, True), zero_force=(False, True), sparse=(False, True), deterministic=(False, True)
+  )
+  def test_apply_ft_subtrees(self, nworld, flg_add, zero_force, sparse, deterministic):
     """Tests force projection across branches, welded bodies, and independent trees."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
@@ -405,6 +407,7 @@ class SupportTest(parameterized.TestCase):
     d.xfrc_applied.assign(force)
     initial = np.linspace(-0.2, 0.3, nworld * mjm.nv).reshape(nworld, mjm.nv).astype(np.float32)
     qfrc = wp.array(initial, dtype=float) if flg_add else wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    m.opt.deterministic = deterministic
     support.apply_ft(m, d, d.xfrc_applied, qfrc, flg_add, sparse=sparse)
 
     result = qfrc.numpy()
@@ -417,6 +420,61 @@ class SupportTest(parameterized.TestCase):
       _assert_eq(result[world], expected, f"apply_ft_world_{world}")
     if nworld == 2 and (flg_add or not zero_force):
       self.assertFalse(np.allclose(result[0], result[1]))
+
+  @parameterized.product(nworld=(1, 2), flg_add=(False, True))
+  def test_deterministic_wrenches(self, nworld, flg_add):
+    """Wrenches at word and subtree boundaries, including welded descendants."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <default><geom size=".05" contype="0" conaffinity="0"/></default>
+        <worldbody>
+          <replicate count="2" offset="1 0 0">
+            <body>
+              <freejoint/>
+              <geom/>
+              <replicate count="30" offset="0 .01 0"><body/></replicate>
+              <body pos=".2 0 0">
+                <joint axis="1 0 0"/>
+                <geom/>
+                <replicate count="31" offset="0 .01 0"><body/></replicate>
+              </body>
+              <body pos="0 0 .3"><joint type="ball"/><geom/></body>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    m.opt.deterministic = True
+    mjwarp.fwd_position(m, d)
+    rng = np.random.default_rng(42)
+    initial = rng.normal(size=(nworld, mjm.nv)).astype(np.float32)
+    qfrc = wp.empty_like(d.qfrc_smooth)
+    force = np.zeros((nworld, mjm.nbody, 6), dtype=np.float32)
+    for active in ([0, 1, 31, 32, 33, 62, 63, 64, 65, 95, 96, 127, 128], range(mjm.nbody), []):
+      force.fill(0.0)
+      force[:, active] = rng.normal(size=(nworld, len(active), 6))
+      if nworld > 1:
+        force[1, ::2] = 0.0
+      d.xfrc_applied.assign(force)
+      expected = initial.astype(float) if flg_add else np.zeros_like(initial, dtype=float)
+      for world in range(nworld):
+        for b in range(1, mjm.nbody):
+          mujoco.mj_applyFT(mjm, mjd, force[world, b, :3], force[world, b, 3:], mjd.xipos[b], b, expected[world])
+
+      for repeat in range(3):
+        if flg_add:
+          qfrc.assign(initial)
+        else:
+          qfrc.fill_(wp.inf)
+        support.apply_ft(m, d, d.xfrc_applied, qfrc, flg_add, sparse=True)
+        if repeat == 0:
+          result = qfrc.numpy().copy()
+          _assert_eq(result, expected, "deterministic_wrenches")
+        else:
+          self.assertEqual(qfrc.numpy().tobytes(), result.tobytes())
 
   @parameterized.parameters(
     (ConeType.PYRAMIDAL, 1, False),
