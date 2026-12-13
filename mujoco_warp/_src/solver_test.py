@@ -412,6 +412,23 @@ def _megakernel_fixture(cone, jacobian, nbox):
 
 
 class SolverTest(parameterized.TestCase):
+  def test_partial_inertia_tile(self):
+    """The padded DOFs in a partial tile must not read before the mass buffer."""
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <replicate count="129">
+            <body><joint/><geom size=".1" contype="0" conaffinity="0"/></body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+    """)
+    m = mjw.put_model(mjm)
+    mass = wp.ones((1, m.nC), dtype=float)
+    scale = wp.empty(1, dtype=float)
+    solver.launch_inertia_scale(m, mass, scale)
+    np.testing.assert_allclose(scale.numpy(), [1.0 / mjm.nv], rtol=1e-6)
+
   @absltest.skipIf(not wp.get_device().is_cuda, "Deterministic scatter buffers require CUDA.")
   def test_deterministic_sparse_row_stride(self):
     """Narrow row launches keep deterministic sparse scatters within their record buffer."""

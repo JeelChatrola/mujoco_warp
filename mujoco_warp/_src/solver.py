@@ -257,8 +257,9 @@ def _add_qfrc_smooth_eff(
 
 
 @wp.func
-def _diag_adr(rowadr: int, rownnz: int) -> int:
-  return rowadr + rownnz - 1
+def _diag_adr_or_pad(rowadr: int, rownnz: int) -> int:
+  # Padded rows have zero entries. Warp 1.15 does not guard negative gather indices.
+  return wp.where(rownnz > 0, rowadr + rownnz - 1, 0x7FFFFFFF)
 
 
 @cache_kernel
@@ -306,7 +307,7 @@ def _inertia_scale_tiled(
     rowadr = wp.tile_load(M_rowadr, shape=(smooth.WORLD_SUM_CHUNK,), offset=(start,))
     rownnz = wp.tile_load(M_rownnz, shape=(smooth.WORLD_SUM_CHUNK,), offset=(start,))
     diag = wp.tile_load_indexed(
-      M_in[worldid], wp.tile_map(_diag_adr, rowadr, rownnz), shape=(smooth.WORLD_SUM_CHUNK,), storage="shared"
+      M_in[worldid], wp.tile_map(_diag_adr_or_pad, rowadr, rownnz), shape=(smooth.WORLD_SUM_CHUNK,), storage="shared"
     )
     if lane == 0:
       for i in range(wp.min(smooth.WORLD_SUM_CHUNK, nv - start)):
