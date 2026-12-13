@@ -548,6 +548,75 @@ class DerivativeTest(parameterized.TestCase):
     self.assertFalse(np.any(np.isnan(mjw_out)))
     _assert_eq(mjw_out, mj_out, "M - dt * qDeriv (sparse tendon coupled)")
 
+  @parameterized.product(nworld=(1, 2), shared=(False, True), deterministic=(False, True))
+  def test_single_dof_actuators(self, nworld, shared, deterministic):
+    """Batched gears, a passive DOF and a repeated-joint fallback for implicit damping."""
+    target = "hinge" if shared else "slide"
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="implicitfast" jacobian="sparse"/>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <body pos="0 .2 0">
+              <joint name="slide" type="slide" axis="0 1 0"/>
+              <geom size=".05"/>
+              <body pos=".2 0 0">
+                <joint name="hinge" armature=".1"/>
+                <geom size=".05"/>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <position joint="hinge" gear="-2" kp="4" kv=".2"/>
+          <position jointinparent="{target}" gear=".5" kp="3" kv=".3"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"actuator_gear": nworld},
+    )
+    self.assertEqual(m.actuator_unique_dof, not shared)
+    m.opt.deterministic = deterministic
+    gear = m.actuator_gear.numpy().copy()
+    if nworld > 1:
+      gear[1, :, 0] = (0.3, -1.5)
+    m.actuator_gear.assign(gear)
+    rng = np.random.default_rng(17)
+    qpos = rng.uniform(-0.1, 0.1, size=d.qpos.shape).astype(np.float32)
+    qvel = rng.uniform(-0.3, 0.3, size=d.qvel.shape).astype(np.float32)
+    ctrl = rng.uniform(-0.2, 0.2, size=d.ctrl.shape).astype(np.float32)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    d.ctrl.assign(ctrl)
+    d.actuator_moment.fill_(wp.inf)
+    d.actuator_length.fill_(wp.inf)
+    d.qfrc_actuator.fill_(wp.inf)
+    out = wp.full((nworld, m.nC), wp.inf, dtype=float)
+    mjw.forward(m, d)
+    mjw.deriv_smooth_vel(m, d, out)
+    for w in range(nworld):
+      mjm.actuator_gear[:] = gear[w]
+      mjd.qpos[:] = qpos[w]
+      mjd.qvel[:] = qvel[w]
+      mjd.ctrl[:] = ctrl[w]
+      mujoco.mj_step(mjm, mjd)
+      _assert_eq(d.actuator_length.numpy()[w], mjd.actuator_length, "length")
+      _assert_eq(d.qfrc_actuator.numpy()[w], mjd.qfrc_actuator, "force")
+      if not shared:
+        np.testing.assert_array_equal(d.moment_rowadr.numpy()[w], mjd.moment_rowadr)
+        np.testing.assert_array_equal(d.moment_colind.numpy()[w], mjd.moment_colind)
+      result = np.zeros((m.nv, m.nv))
+      mass = np.zeros_like(result)
+      deriv = np.zeros_like(result)
+      mujoco.mju_sym2dense(result, out.numpy()[w].astype(float), mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+      mujoco.mj_fullM(mjm, mjd, mass)
+      mujoco.mju_sparse2dense(deriv, mjd.qDeriv, mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
+      np.testing.assert_allclose(result, mass - mjm.opt.timestep * deriv, rtol=1e-5, atol=1e-6)
+
   def test_smooth_vel_sparse_free_joint_precedes_actuator(self):
     """A free joint preceding an actuator must not shift its damping contribution."""
     mjm, mjd, m, d = test_data.fixture(

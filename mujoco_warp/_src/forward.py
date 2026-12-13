@@ -3760,7 +3760,7 @@ def _tendon_actuator_force_clamp(disable_actuator: bool = False):
 
 
 @cache_kernel
-def _qfrc_actuator(nv: int, deterministic: bool = False):
+def _qfrc_actuator(nv: int, unique_dof: bool, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3787,7 +3787,10 @@ def _qfrc_actuator(nv: int, deterministic: bool = False):
       sparseid = rowadr + i
       colind = moment_colind_in[worldid, sparseid]
       qfrc = actuator_moment_in[worldid, sparseid] * act_force
-      wp.atomic_add(qfrc_actuator_out[worldid], colind, qfrc)
+      if wp.static(unique_dof):
+        qfrc_actuator_out[worldid, colind] = qfrc
+      else:
+        wp.atomic_add(qfrc_actuator_out[worldid], colind, qfrc)
 
   return kernel
 
@@ -3929,10 +3932,9 @@ def fwd_actuation(m: Model, d: Data):
         outputs=[d.actuator_force],
       )
 
-    # TODO(team): optimize performance
     d.qfrc_actuator.zero_()
     wp.launch(
-      _qfrc_actuator(m.nv if det_atomics else 0, det_atomics),
+      _qfrc_actuator(m.nv if det_atomics and not m.actuator_unique_dof else 0, m.actuator_unique_dof, det_atomics),
       dim=(d.nworld, m.nactuator),
       inputs=[
         d.moment_rownnz,
