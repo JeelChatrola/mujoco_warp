@@ -1917,7 +1917,9 @@ class Model:
                     index into wrap_geom_adr
     max_wrap_chain: maximum number of geoms in a chain
     wrap_pulley_scale: pulley scaling                        (nwrap,)
-    actuator_trntype_body_adr: addresses for actuators
+    actuator_trntype_body_adr: body transmission actuator indices grouped by body
+    body_trnrange: first index in actuator_trntype_body_adr and count for each body
+    max_body_trn: maximum number of body transmissions on a single body
                                with body transmission
     sensor_pos_adr: addresses for position sensors
     sensor_limitpos_adr: address for limit position sensors
@@ -2576,6 +2578,8 @@ class Model:
   max_wrap_chain: int
   wrap_pulley_scale: array("nwrap", float)
   actuator_trntype_body_adr: array("nacttrnbody", int)
+  body_trnrange: array("nbody", wp.vec2i)
+  max_body_trn: int
   sensor_pos_adr: array("nsensor_pos", int)
   sensor_limitpos_adr: array("nsensor_limitpos", int)
   sensor_vel_adr: array("nsensor_vel", int)

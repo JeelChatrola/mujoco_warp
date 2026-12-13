@@ -1708,7 +1708,13 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       if tadr <= padr < tadr + tnum:
         m.wrap_pulley_scale[padr : tadr + tnum] = 1.0 / mjm.wrap_prm[padr]
 
-  m.actuator_trntype_body_adr = np.nonzero(mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY)[0]
+  # Group transmissions by body so contacts can find the actuators on each side.
+  actuators = np.nonzero(mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY)[0]
+  bodies = mjm.actuator_trnid[actuators, 0]
+  counts = np.bincount(bodies, minlength=mjm.nbody)
+  m.actuator_trntype_body_adr = actuators[np.argsort(bodies, kind="stable")]
+  m.body_trnrange = np.column_stack((np.cumsum(counts) - counts, counts))
+  m.max_body_trn = int(counts.max())
 
   # sensor addresses
   is_contact = mjm.sensor_type == mujoco.mjtSensor.mjSENS_CONTACT

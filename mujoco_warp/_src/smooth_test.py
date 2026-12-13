@@ -1552,6 +1552,56 @@ class SmoothTest(parameterized.TestCase):
     )
     _assert_eq(wp_actuator_moment, actuator_moment, "actuator_moment")
 
+  @parameterized.product(nworld=[1, 2], distance=[0.18, 0.21])
+  def test_adhesion_sparse_moments(self, nworld, distance):
+    """A contact contributes to both bodies and to every actuator on the same body."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic" jacobian="sparse"/>
+        <worldbody>
+          <body name="left"><freejoint/><geom size=".1" gap=".03"/></body>
+          <replicate count="22" offset="0 0 1">
+            <body pos="0 0 1"><freejoint/><geom size=".1" contype="0" conaffinity="0"/></body>
+          </replicate>
+          <body name="right" pos=".18 0 0"><freejoint/><geom size=".1"/></body>
+        </worldbody>
+        <actuator>
+          <adhesion body="right" ctrlrange="0 1"/>
+          <adhesion body="left" ctrlrange="0 1"/>
+          <adhesion body="right" ctrlrange="0 1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    qpos = d.qpos.numpy()
+    qpos[0, -7] = distance  # active contact or gap with no constraint row
+    if nworld == 2:
+      qpos[1, -7] = 0.3  # no contact
+    d.qpos.assign(qpos)
+    d.actuator_moment.fill_(wp.inf)
+    for arr in (d.moment_rownnz, d.moment_rowadr, d.moment_colind):
+      arr.fill_(-1)
+    mjw.fwd_position(m, d)
+
+    rownnz = d.moment_rownnz.numpy()
+    rowadr = d.moment_rowadr.numpy()
+    colind = d.moment_colind.numpy()
+    moment = d.actuator_moment.numpy()
+    for w in range(nworld):
+      ref = mujoco.MjData(mjm)
+      ref.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, ref)
+      np.testing.assert_array_equal(ref.moment_rownnz, 2 if w == 0 else 0)
+      np.testing.assert_array_equal(rownnz[w], ref.moment_rownnz)
+      for a, count in enumerate(rownnz[w]):
+        actual = slice(rowadr[w, a], rowadr[w, a] + count)
+        expected = slice(ref.moment_rowadr[a], ref.moment_rowadr[a] + count)
+        np.testing.assert_array_equal(colind[w, actual], ref.moment_colind[expected])
+        _assert_eq(moment[w, actual], ref.actuator_moment[expected], "actuator_moment")
+
   @parameterized.named_parameters(_tree_cases())
   def test_subtree_vel(self, model):
     """Tests subtree_vel."""

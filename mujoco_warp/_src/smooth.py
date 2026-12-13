@@ -3899,16 +3899,8 @@ def _transmission(deterministic: bool = False):
       # cannot compute meaningful length, set to zero
       actuator_length_out[worldid, actid] = 0.0
 
-      # initialize moment
-      rowadr = wp.atomic_add(moment_nnz, worldid, nv)
-      moment_rownnz_out[worldid, actid] = nv
-      moment_rowadr_out[worldid, actid] = rowadr
-      for i in range(nv):
-        sparseid = rowadr + i
-        moment_colind_out[worldid, sparseid] = i
-        actuator_moment_out[worldid, sparseid] = 0.0
-
-      # moment computed by _transmission_body_moment and _transmission_body_moment_scale
+      # Reserve a dense row. Compact it after all contacts have contributed.
+      moment_rowadr_out[worldid, actid] = wp.atomic_add(moment_nnz, worldid, nv)
     elif trntype == TrnType.SITE:
       trnid = actuator_trnid[actid]
       siteid = trnid[0]
@@ -4099,6 +4091,20 @@ def _transmission(deterministic: bool = False):
   return kernel
 
 
+@wp.kernel
+def _transmission_body_moment_zero(
+  # Model:
+  actuator_trntype_body_adr: wp.array[int],
+  # Data in:
+  moment_rowadr_in: wp.array2d[int],
+  # Data out:
+  actuator_moment_out: wp.array2d[float],
+):
+  worldid, trnbodyid, dofid = wp.tid()
+  actid = actuator_trntype_body_adr[trnbodyid]
+  actuator_moment_out[worldid, moment_rowadr_in[worldid, actid] + dofid] = 0.0
+
+
 @cache_kernel
 def _transmission_body_moment(
   nmaxpyramid: int,
@@ -4119,9 +4125,9 @@ def _transmission_body_moment(
     body_rootid: wp.array[int],
     dof_bodyid: wp.array[int],
     geom_bodyid: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
     body_isdofancestor: wp.array2d[int],
     actuator_trntype_body_adr: wp.array[int],
+    body_trnrange: wp.array[wp.vec2i],
     # Data in:
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
@@ -4143,14 +4149,13 @@ def _transmission_body_moment(
     nacon_in: wp.array[int],
     # In:
     efc_is_sparse: bool,
+    nthread: int,
     # Data out:
     actuator_moment_out: wp.array2d[float],
     # Out:
     actuator_trntype_body_ncon_out: wp.array2d[int],
   ):
-    trnbodyid, conid, dofid = wp.tid()
-    actid = actuator_trntype_body_adr[trnbodyid]
-    bodyid = actuator_trnid[actid][0]
+    conid, slot, dofid = wp.tid()
 
     if conid >= nacon_in[0]:
       return
@@ -4174,9 +4179,16 @@ def _transmission_body_moment(
     b1 = geom_bodyid[g1]
     b2 = geom_bodyid[g2]
 
-    # irrelevant contact, continue
-    if b1 != bodyid and b2 != bodyid:
-      return
+    # Each contact contributes once to each actuator attached to either body.
+    first = body_trnrange[b1]
+    if slot < first[1]:
+      trnbodyid = first[0] + slot
+    else:
+      second = body_trnrange[b2]
+      if b1 == b2 or slot - first[1] >= second[1]:
+        return
+      trnbodyid = second[0] + slot - first[1]
+    actid = actuator_trntype_body_adr[trnbodyid]
 
     exclude = contact_dist_in[conid] >= contact_includemargin_in[conid]
     if wp.static(flg_adhesion):
@@ -4236,52 +4248,69 @@ def _transmission_body_moment(
       contact_frame = contact_frame_in[conid]
       normal = wp.vec3(contact_frame[0, 0], contact_frame[0, 1], contact_frame[0, 2])
 
-      # get Jacobian difference
+      # A gap contact can have no constraint row. Cover all DOFs even with a sparse launch.
       efcid0 = contact_efc_address_in[conid][0]
-      if efc_is_sparse and efcid0 >= 0:
-        # contact has valid efc row: use sparse pattern
-        if dofid >= efc_J_rownnz_in[worldid, efcid0]:
-          return
-        sparseid = efc_J_rowadr_in[worldid, efcid0] + dofid
-        colind = efc_J_colind_in[worldid, 0, sparseid]
-      else:
-        # excluded contact with no efc row or dense: use dofid directly
-        colind = dofid
+      has_pattern = efc_is_sparse and (efcid0 >= 0)
+      width = efc_J_rownnz_in[worldid, efcid0] if has_pattern else dof_bodyid.shape[0]
+      for i in range(dofid, width, nthread):
+        colind = i
+        if has_pattern:
+          sparseid = efc_J_rowadr_in[worldid, efcid0] + i
+          colind = efc_J_colind_in[worldid, 0, sparseid]
 
-      jacp1, _ = support.jac_dof(
-        body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, contact_pos, b1, colind, worldid
-      )
-      jacp2, _ = support.jac_dof(
-        body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, contact_pos, b2, colind, worldid
-      )
+        jacp1, _ = support.jac_dof(
+          body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, contact_pos, b1, colind, worldid
+        )
+        jacp2, _ = support.jac_dof(
+          body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, contact_pos, b2, colind, worldid
+        )
 
-      jacdif = jacp2 - jacp1
+        jacdif = jacp2 - jacp1
 
-      # project Jacobian along the normal of the contact frame
-      wp.atomic_add(actuator_moment_out[worldid], rowadr + colind, wp.dot(normal, jacdif))
+        # project Jacobian along the normal of the contact frame
+        wp.atomic_add(actuator_moment_out[worldid], rowadr + colind, wp.dot(normal, jacdif))
 
   return kernel
 
 
-@wp.kernel
+@wp.kernel(module="unique", enable_backward=False)
 def _transmission_body_moment_scale(
   # Model:
+  nv: int,
   actuator_trntype_body_adr: wp.array[int],
   # Data in:
   moment_rowadr_in: wp.array2d[int],
   # In:
   actuator_trntype_body_ncon_in: wp.array2d[int],
   # Data out:
+  moment_rownnz_out: wp.array2d[int],
+  moment_colind_out: wp.array2d[int],
   actuator_moment_out: wp.array2d[float],
 ):
-  worldid, trnbodyid, dofid = wp.tid()
-
+  worldid, trnbodyid, lane = wp.tid()
+  lanes = wp.block_dim()
+  actid = actuator_trntype_body_adr[trnbodyid]
+  rowadr = moment_rowadr_in[worldid, actid]
   ncon = actuator_trntype_body_ncon_in[worldid, trnbodyid]
 
+  # Pack nonzeros in column order, as in mj_transmission. The scan reads a full tile before
+  # writing, and the destination never extends beyond that tile, so the row can be packed in place.
+  nnz = int(0)
   if ncon > 0:
-    actid = actuator_trntype_body_adr[trnbodyid]
-    rowadr = moment_rowadr_in[worldid, actid]
-    actuator_moment_out[worldid, rowadr + dofid] /= -float(ncon)
+    for offset in range(0, nv, lanes):
+      dofid = offset + lane
+      value = float(0.0)
+      if dofid < nv:
+        value = actuator_moment_out[worldid, rowadr + dofid]
+      prefix = wp.tile_scan_inclusive(wp.tile(int(value != 0.0)))
+      dst = rowadr + nnz + wp.untile(prefix) - 1
+      nnz += prefix[lanes - 1]
+      if value != 0.0:
+        moment_colind_out[worldid, dst] = dofid
+        actuator_moment_out[worldid, dst] = value / -float(ncon)
+
+  if lane == 0:
+    moment_rownnz_out[worldid, actid] = nnz
 
 
 @event_scope
@@ -4331,11 +4360,20 @@ def transmission(m: Model, d: Data):
   )
 
   if m.nacttrnbody:
-    # compute moments
+    # Clear the dense accumulation rows in parallel across DOFs.
+    wp.launch(
+      _transmission_body_moment_zero,
+      dim=(d.nworld, m.nacttrnbody, m.nv),
+      inputs=[m.actuator_trntype_body_adr, d.moment_rowadr],
+      outputs=[d.actuator_moment],
+    )
+
     ncon = wp.zeros((d.nworld, m.nacttrnbody), dtype=int)
 
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     flg_speculative = speculative_enabled(m)
+    # Retain one thread per DOF in deterministic mode to bound the number of atomic records.
+    nthread = m.max_efc_J_rownnz if m.is_sparse and not det_atomics else m.nv
     wp.launch(
       _transmission_body_moment(
         m.nmaxpyramid if det_atomics else 0,
@@ -4343,16 +4381,16 @@ def transmission(m: Model, d: Data):
         flg_speculative,
         det_atomics,
       ),
-      dim=(m.nacttrnbody, d.naconmax, m.nv),
+      dim=(d.naconmax, min(m.nacttrnbody, 2 * m.max_body_trn), nthread),
       inputs=[
         m.opt.cone,
         m.body_parentid,
         m.body_rootid,
         m.dof_bodyid,
         m.geom_bodyid,
-        m.actuator_trnid,
         m.body_isdofancestor,
         m.actuator_trntype_body_adr,
+        m.body_trnrange,
         d.subtree_com,
         d.cdof,
         d.moment_rowadr,
@@ -4372,16 +4410,18 @@ def transmission(m: Model, d: Data):
         d.efc.J,
         d.nacon,
         m.is_sparse,
+        nthread,
       ],
       outputs=[d.actuator_moment, ncon],
     )
 
-    # scale moments
-    wp.launch(
+    # Scale the moments and compact the rows for velocity and force evaluation.
+    wp.launch_tiled(
       _transmission_body_moment_scale,
-      dim=(d.nworld, m.nacttrnbody, m.nv),
-      inputs=[m.actuator_trntype_body_adr, d.moment_rowadr, ncon],
-      outputs=[d.actuator_moment],
+      dim=(d.nworld, m.nacttrnbody),
+      inputs=[m.nv, m.actuator_trntype_body_adr, d.moment_rowadr, ncon],
+      outputs=[d.moment_rownnz, d.moment_colind, d.actuator_moment],
+      block_dim=128,
     )
 
 
