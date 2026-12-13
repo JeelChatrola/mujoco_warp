@@ -1089,6 +1089,7 @@ def _triangle_dist2(a: wp.vec3, b: wp.vec3, c: wp.vec3) -> float:
 def _polytope2(
   # In:
   pt: Polytope,
+  dist: float,
   simplex: mat43,
   simplex1: mat43,
   simplex2: mat43,
@@ -1140,19 +1141,20 @@ def _polytope2(
 
   # A face through the origin needs a new triangle. Keep the pair of equatorial
   # vertices and choose the pole whose triangle is closest to the origin.
+  face_tol2 = wp.where(dist < MIN_EPATOL, MIN_EPATOL * MIN_EPATOL, MIN_DIST2)
   a = int(-1)
   b = int(-1)
-  if _attach_face(pt, 0, 0, 2, 3) < MIN_DIST2:
+  if _attach_face(pt, 0, 0, 2, 3) < face_tol2:
     a, b = 2, 3
-  elif _attach_face(pt, 1, 0, 4, 2) < MIN_DIST2:
+  elif _attach_face(pt, 1, 0, 4, 2) < face_tol2:
     a, b = 4, 2
-  elif _attach_face(pt, 2, 0, 3, 4) < MIN_DIST2:
+  elif _attach_face(pt, 2, 0, 3, 4) < face_tol2:
     a, b = 3, 4
-  elif _attach_face(pt, 3, 1, 3, 2) < MIN_DIST2:
+  elif _attach_face(pt, 3, 1, 3, 2) < face_tol2:
     a, b = 2, 3
-  elif _attach_face(pt, 4, 1, 2, 4) < MIN_DIST2:
+  elif _attach_face(pt, 4, 1, 2, 4) < face_tol2:
     a, b = 4, 2
-  elif _attach_face(pt, 5, 1, 4, 3) < MIN_DIST2:
+  elif _attach_face(pt, 5, 1, 4, 3) < face_tol2:
     a, b = 3, 4
 
   if a >= 0:
@@ -1252,9 +1254,9 @@ def _polytope3(
     pt.status = 5
     return pt
 
-  # With the origin inside the GJK simplex, keep faces separated from it by more than
-  # EPA's tolerance. Preserve the larger guard for a simplex with a residual gap.
-  face_tol2 = wp.where(dist == 0.0, MIN_EPATOL * MIN_EPATOL, MIN_DIST3)
+  # A GJK simplex can contain the origin up to roundoff. Only use the larger
+  # face guard if its residual exceeds the EPA tolerance.
+  face_tol2 = wp.where(dist < MIN_EPATOL, MIN_EPATOL * MIN_EPATOL, MIN_DIST3)
   # create hexahedron for EPA
   if _attach_face(pt, 0, 4, 0, 1) < face_tol2:
     pt.status = 6
@@ -1493,7 +1495,10 @@ def _epa(
       if _is_face_deleted(pt.face[i]):
         continue
 
-      if wp.dot(pt.face_pr[i], w) - pt.face_norm2[i] > 1e-10:
+      # The projection length scales the visibility test. A nearly coplanar support
+      # can otherwise delete a face and leave a collinear edge on the horizon.
+      visibility = wp.dot(pt.face_pr[i], w) - pt.face_norm2[i]
+      if visibility > 1e-10 and visibility * visibility > MIN_EPATOL * MIN_EPATOL * pt.face_norm2[i]:
         nvalid = wp.where(_is_invalid_face(pt.face[i]), nvalid, nvalid - 1)
         pt.face[i] = _delete_face(pt.face[i])
         face = _get_face_verts(pt.face[i])
@@ -2940,6 +2945,7 @@ def epa_phase(
       allow_edge = False
       pt, reduced = _polytope2(
         pt,
+        result.dist,
         seed.simplex,
         seed.simplex1,
         seed.simplex2,
