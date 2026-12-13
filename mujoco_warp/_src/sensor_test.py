@@ -398,6 +398,51 @@ class SensorTest(parameterized.TestCase):
       _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
   @parameterized.parameters(1, 2)
+  def test_camera_tiles(self, nworld):
+    """Compare partial tiles, projections, mixed sites and scheduled rays with a full scan."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"><flag contact="disable"/></option>
+        <worldbody>
+          <replicate count="33" offset=".05 0 0">
+            <geom type="capsule" size=".02 .16" pos="-.8 0 0" zaxis="0 1 0"/>
+          </replicate>
+          <geom type="box" pos="-.21 -.34 .3" size=".15 .08 .2"/>
+          <geom type="ellipsoid" size=".3 .0001 .2" euler="0 50 30"/>
+          <geom type="sphere" size=".5" rgba="1 1 1 0"/>
+          <body pos="0 0 2">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".3"/>
+            <site name="probe" euler="180 0 0"/>
+            <camera name="ortho" projection="orthographic" resolution="17 13" fovy="2"/>
+            <camera name="persp" resolution="19 15" sensorsize="3 2" focal="2 1.5" principal=".1 -.1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <rangefinder camera="ortho" data="dist dir origin point normal depth"/>
+          <rangefinder site="probe"/>
+          <rangefinder camera="persp" data="dist normal" interval=".004 0" nsample="3"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    ref = mjw.put_data(mjm, mjd, nworld=nworld)
+    tiles = m.rangefinder_tiles
+    self.assertGreater(tiles.size, 0)
+    empty = wp.empty(0, dtype=wp.vec4i)
+    velocities = np.linspace(0.2, 1.0, nworld, dtype=np.float32).reshape(nworld, 1)
+    for data in (ref, d):
+      data.qvel.assign(velocities)
+    for _ in range(5):
+      m.rangefinder_tiles = empty
+      mjw.step(m, ref)
+      m.rangefinder_tiles = tiles
+      mjw.step(m, d)
+      _assert_eq(d.sensordata.numpy(), ref.sensordata.numpy(), "tiled rangefinders")
+
+  @parameterized.parameters(1, 2)
   def test_rangefinder_camera(self, nworld):
     """Test camera-attached rangefinder sensors."""
     mjm, mjd, m, d = test_data.fixture(
