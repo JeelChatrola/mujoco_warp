@@ -1840,6 +1840,7 @@ class Model:
     has_tendon_stiffness: whether any tendon has positive stiffness
     has_tendon_damping: whether any tendon has positive damping
     has_efm_actuator: whether any actuator contributes effective metric coupling
+    actuator_unique_dof: all actuators drive distinct hinge or slide joints
     has_actuator_wrap: whether any wrap-eligible rotational actuator is present
     has_actuator_dcmotor: whether any DC motor actuator is present
     efm_chol_active: whether 1D rod effective Cholesky preconditioner is active
@@ -2501,6 +2502,7 @@ class Model:
   has_tendon_stiffness: bool
   has_tendon_damping: bool
   has_efm_actuator: bool
+  actuator_unique_dof: bool
   has_actuator_wrap: bool
   has_actuator_dcmotor: bool
   efm_chol_active: bool

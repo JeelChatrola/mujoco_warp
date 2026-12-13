@@ -1258,6 +1258,16 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
           has_actuator_wrap = True
           break
   m.has_actuator_wrap = has_actuator_wrap
+  # Hinge and slide transmissions have one moment entry. If the joints are distinct,
+  # both force and damping projection also have exactly one writer per output.
+  trn = mujoco.mjtTrn
+  joints = mjm.actuator_trnid[:, 0]
+  m.actuator_unique_dof = bool(
+    mjm.nactuator
+    and np.all(np.isin(mjm.actuator_trntype, (trn.mjTRN_JOINT, trn.mjTRN_JOINTINPARENT)))
+    and np.all(np.isin(mjm.jnt_type[joints], (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE)))
+    and np.unique(joints).size == mjm.nactuator
+  )
   m.has_actuator_dcmotor = bool(mjm.nactuator > 0 and np.any(mjm.actuator_dyntype == int(mujoco.mjtDyn.mjDYN_DCMOTOR)))
   m.has_1d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 1))
   m.has_2d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 2))

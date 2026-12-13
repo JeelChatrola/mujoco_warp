@@ -604,7 +604,7 @@ def _nonzero_mask(x: float) -> float:
 
 
 @cache_kernel
-def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = False):
+def _qderiv_actuator_passive_actuation_sparse(nM: int, unique_dof: bool, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -650,7 +650,10 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
         elemid = M_elemid[dofi, dofj]
         if elemid >= 0:
           contrib = moment_i * moment_j * vel
-          wp.atomic_add(qDeriv_out[worldid], elemid, contrib)
+          if wp.static(unique_dof):
+            qDeriv_out[worldid, elemid] = contrib
+          else:
+            wp.atomic_add(qDeriv_out[worldid], elemid, contrib)
 
   return kernel
 
@@ -2012,7 +2015,9 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
       )
       # out (qDeriv) is in M-structure.
       wp.launch(
-        _qderiv_actuator_passive_actuation_sparse(m.nM if det_atomics else 0, det_atomics),
+        _qderiv_actuator_passive_actuation_sparse(
+          m.nM if det_atomics and not m.actuator_unique_dof else 0, m.actuator_unique_dof, det_atomics
+        ),
         dim=(d.nworld, m.nactuator),
         inputs=[
           m.M_elemid,

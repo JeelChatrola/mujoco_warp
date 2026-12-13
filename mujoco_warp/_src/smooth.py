@@ -4284,6 +4284,32 @@ def _transmission_body_moment_scale(
     actuator_moment_out[worldid, rowadr + dofid] /= -float(ncon)
 
 
+@wp.kernel
+def _transmission_single_dof(
+  # Model:
+  jnt_qposadr: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  actuator_trnid: wp.array[wp.vec2i],
+  actuator_gear: wp.array2d[wp.spatial_vector],
+  # Data in:
+  qpos_in: wp.array2d[float],
+  # Data out:
+  actuator_length_out: wp.array2d[float],
+  moment_rownnz_out: wp.array2d[int],
+  moment_rowadr_out: wp.array2d[int],
+  moment_colind_out: wp.array2d[int],
+  actuator_moment_out: wp.array2d[float],
+):
+  worldid, actid = wp.tid()
+  joint = actuator_trnid[actid][0]
+  gear = actuator_gear[worldid % actuator_gear.shape[0], actid][0]
+  actuator_length_out[worldid, actid] = qpos_in[worldid, jnt_qposadr[joint]] * gear
+  moment_rownnz_out[worldid, actid] = 1
+  moment_rowadr_out[worldid, actid] = actid
+  moment_colind_out[worldid, actid] = jnt_dofadr[joint]
+  actuator_moment_out[worldid, actid] = gear
+
+
 @event_scope
 def transmission(m: Model, d: Data):
   """Computes actuator/transmission lengths and moments.
@@ -4291,7 +4317,15 @@ def transmission(m: Model, d: Data):
   Updates the actuator length and moments for all actuators in the model, including joint
   and tendon transmissions.
   """
-  # TODO(team): investigate pre-computing moment_rownnz, moment_rowadr, moment_colind
+  if m.actuator_unique_dof:
+    wp.launch(
+      _transmission_single_dof,
+      dim=(d.nworld, m.nactuator),
+      inputs=[m.jnt_qposadr, m.jnt_dofadr, m.actuator_trnid, m.actuator_gear, d.qpos],
+      outputs=[d.actuator_length, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
+    )
+    return
+
   moment_nnz = wp.zeros((d.nworld,), dtype=int)
 
   wp.launch(
