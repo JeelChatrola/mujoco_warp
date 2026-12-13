@@ -1415,15 +1415,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.body_isdofancestor = body_isdofancestor
 
   # precalculated geom pairs
-  geom1, geom2, nxn_pairid_contact = _nxn_pairid_contact(mjm)
-  m.nxn_geom_pair = np.stack((geom1, geom2), axis=1)
-  m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (geom1, geom2, nxn_pairid_contact), body_isdofancestor[:, : mjm.nv])
+  m.nxn_geom_pair, nxn_pairid_contact = _nxn_pairid_contact(mjm)
+  m.max_efc_J_rownnz = _max_efc_J_rownnz(mjm, (m.nxn_geom_pair, nxn_pairid_contact), body_isdofancestor[:, : mjm.nv])
 
   sensor_collision_adr = np.nonzero(is_collision_sensor)[0]
   collision_sensor_adr = np.full(mjm.nsensor, -1)
   collision_sensor_adr[sensor_collision_adr] = np.arange(len(sensor_collision_adr))
 
-  nxn_pairid_collision = -1 * np.ones(len(geom1), dtype=int)
+  nxn_pairid_collision = np.full(len(nxn_pairid_contact), -1, dtype=np.int32)
   pairids = []
   sensor_collision_start_adr = []
   for i in range(sensor_collision_adr.size):
@@ -1472,7 +1471,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     opt.broadphase = types.BroadphaseType.SAP_SEGMENTED
 
   m.nxn_geom_pair_filtered = m.nxn_geom_pair[nxn_include]
-  m.nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])
+  m.nxn_pairid = np.stack((nxn_pairid_contact, nxn_pairid_collision), axis=1)
   m.nxn_pairid_filtered = m.nxn_pairid[nxn_include]
 
   if m.nxn_geom_pair_filtered.shape[0] > 0:
@@ -1505,17 +1504,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     m.nxn_treepair_body = np.empty((0, 2), dtype=np.int32)
     m.nxn_treepair_adr = np.empty((0,), dtype=np.int32)
 
-  # count contact pair types
-  def geom_trid_index(i, j):
-    i, j = (j, i) if j < i else (i, j)
-    return (i * (2 * len(types.GeomType) - i - 1)) // 2 + j
-
-  m.geom_pair_type_count = tuple(
-    np.bincount(
-      [geom_trid_index(mjm.geom_type[geom1[i]], mjm.geom_type[geom2[i]]) for i in np.arange(len(geom1)) if nxn_include[i]],
-      minlength=len(types.GeomType) * (len(types.GeomType) + 1) // 2,
-    )
-  )
+  m.geom_pair_type_count = _geom_pair_type_count(mjm, m.nxn_geom_pair_filtered)
 
   # hull vertices in convex graph order, so the support hill climb reads a neighbor by its graph id
   m.mesh_graphvert = np.zeros_like(mjm.mesh_vert)
@@ -3090,41 +3079,65 @@ def _body_isdofancestor(mjm: mujoco.MjModel) -> np.ndarray:
   return body_isdofancestor
 
 
-def _nxn_pairid_contact(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+# Limit temporary masks and type indices to a few hundred KiB each.
+_PAIR_CHUNK = 65536
+
+
+def _geom_pair_type_count(mjm: mujoco.MjModel, pairs: np.ndarray) -> tuple[int, ...]:
+  """Count selected pairs by their unordered pair of geom types."""
+  ntype = len(types.GeomType)
+  counts = np.zeros(ntype * (ntype + 1) // 2, dtype=np.int64)
+  for start in range(0, len(pairs), _PAIR_CHUNK):
+    g1, g2 = mjm.geom_type[pairs[start : start + _PAIR_CHUNK]].T
+    lo = np.minimum(g1, g2)
+    index = (lo * (2 * ntype - lo - 1)) // 2 + np.maximum(g1, g2)
+    counts += np.bincount(index, minlength=len(counts))
+  return tuple(counts)
+
+
+def _nxn_pairid_contact(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray]:
   """Returns the geom pairs and their contact pair id: -1 without a pair, -2 if filtered."""
   filterparent = not (mjm.opt.disableflags & types.DisableBit.FILTERPARENT)
+  n = mjm.ngeom
+  pairs = np.empty((n * (n - 1) // 2, 2), dtype=np.int32)
+  nxn_pairid_contact = np.empty(len(pairs), dtype=np.int32)
 
-  geom1, geom2 = np.triu_indices(mjm.ngeom, k=1)
+  # Build the strict upper triangle in the same order as math.upper_tri_index.
+  ids = np.arange(n, dtype=np.int32)
+  body = mjm.geom_bodyid
+  weld = mjm.body_weldid[body]
+  parent = mjm.body_weldid[mjm.body_parentid[weld]]
+  movable = mjm.body_dofnum[weld] > 0
+  contype, affinity = mjm.geom_contype, mjm.geom_conaffinity
 
-  bodyid1 = mjm.geom_bodyid[geom1]
-  bodyid2 = mjm.geom_bodyid[geom2]
-  contype1 = mjm.geom_contype[geom1]
-  contype2 = mjm.geom_contype[geom2]
-  conaffinity1 = mjm.geom_conaffinity[geom1]
-  conaffinity2 = mjm.geom_conaffinity[geom2]
-  weldid1 = mjm.body_weldid[bodyid1]
-  weldid2 = mjm.body_weldid[bodyid2]
-  weld_parentid1 = mjm.body_weldid[mjm.body_parentid[weldid1]]
-  weld_parentid2 = mjm.body_weldid[mjm.body_parentid[weldid2]]
-
-  self_collision = weldid1 == weldid2
-  # both weld bodies dof-less: no forces can act, skip (matches filterBodyPair)
-  no_dofs = (mjm.body_dofnum[weldid1] == 0) & (mjm.body_dofnum[weldid2] == 0)
-  parent_child_collision = (
-    filterparent & (weldid1 != 0) & (weldid2 != 0) & ((weldid1 == weld_parentid2) | (weldid2 == weld_parentid1))
-  )
-  mask = np.array((contype1 & conaffinity2) | (contype2 & conaffinity1), dtype=bool)
-  exclude = np.isin((bodyid1 << 16) + bodyid2, mjm.exclude_signature)
-
-  nxn_pairid_contact = -1 * np.ones(len(geom1), dtype=int)
-  nxn_pairid_contact[~(mask & ~self_collision & ~no_dofs & ~parent_child_collision & ~exclude)] = -2
+  # Broadcast over consecutive rows, bounding temporary storage for large models.
+  start = 0
+  rows = max(1, _PAIR_CHUNK // max(n, 1))
+  for first in range(0, n - 1, rows):
+    stop = min(first + rows, n - 1)
+    i = (slice(first, stop), None)
+    j = slice(first + 1, n)
+    include = ((contype[i] & affinity[j]) | (contype[j] & affinity[i])) != 0
+    include &= (weld[i] != weld[j]) & (movable[i] | movable[j])
+    if filterparent:
+      include &= (weld[i] == 0) | (weld[j] == 0) | ((weld[i] != parent[j]) & (weld[j] != parent[i]))
+    if mjm.nexclude:
+      include &= ~np.isin((body[i] << 16) + body[j], mjm.exclude_signature)
+    for k in range(first, stop):
+      end = start + n - k - 1
+      pairs[start:end, 0] = k
+      pairs[start:end, 1] = ids[k + 1 :]
+      nxn_pairid_contact[start:end] = include[k - first, k - first :]
+      start = end
+  # Map the stored booleans to -1 for candidates and -2 for filtered pairs.
+  nxn_pairid_contact -= 2
 
   # contact pairs
   for i in range(mjm.npair):
     g1, g2 = int(mjm.pair_geom1[i]), int(mjm.pair_geom2[i])
     nxn_pairid_contact[math.upper_tri_index(mjm.ngeom, min(g1, g2), max(g1, g2))] = i
 
-  return geom1, geom2, nxn_pairid_contact
+  return pairs, nxn_pairid_contact
 
 
 def _mix_condim(a_condim: int, a_priority: int, b_condim: int, b_priority: int) -> int:
@@ -3202,7 +3215,7 @@ def _body_set_nnz(mjm: mujoco.MjModel, bodies) -> int:
 
 def _calculate_max_contact_nnz(
   mjm: mujoco.MjModel,
-  nxn_pair: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+  nxn_pair: tuple[np.ndarray, np.ndarray] | None = None,
   body_isdofancestor: np.ndarray | None = None,
 ) -> int:
   """Returns the maximum number of non-zeros for a single contact constraint.
@@ -3213,7 +3226,8 @@ def _calculate_max_contact_nnz(
     body_isdofancestor: The result of `_body_isdofancestor`, if the caller already has it.
   """
   # a rigid contact row spans the dofs that move either body of a geom pair that can collide
-  geom1, geom2, nxn_pairid_contact = nxn_pair or _nxn_pairid_contact(mjm)
+  pairs, nxn_pairid_contact = nxn_pair or _nxn_pairid_contact(mjm)
+  geom1, geom2 = pairs.T
   contact = nxn_pairid_contact > -2
   weld = np.unique(mjm.body_weldid)
   index = np.zeros(mjm.nbody, dtype=int)
@@ -3345,9 +3359,7 @@ def _efc_rownnz(mjm: mujoco.MjModel) -> list[tuple[int, int]]:
   return rows
 
 
-def _max_efc_J_rownnz(
-  mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray, np.ndarray], body_isdofancestor: np.ndarray
-) -> int:
+def _max_efc_J_rownnz(mjm: mujoco.MjModel, nxn_pair: tuple[np.ndarray, np.ndarray], body_isdofancestor: np.ndarray) -> int:
   """Returns an upper bound on the number of non-zeros in one constraint Jacobian row.
 
   Args:

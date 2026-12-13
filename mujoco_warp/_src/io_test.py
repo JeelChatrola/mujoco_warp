@@ -554,6 +554,27 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.mesh_hulledge_vert.numpy(), mjm.mesh_hulledge_vert)
     np.testing.assert_array_equal(m.mesh_hulledge_id.numpy(), mjm.mesh_hulledge_id)
 
+  def test_pair_table_across_chunks(self):
+    """Only the moving sphere contacts the static boxes, including across row blocks."""
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <replicate count="364" offset=".3 0 0">
+            <geom type="box" size=".1 .1 .1"/>
+          </replicate>
+          <body><freejoint/><geom size=".1"/></body>
+        </worldbody>
+      </mujoco>
+    """)
+    m = put_model(mjm)
+    pairs = np.column_stack(np.triu_indices(mjm.ngeom, 1))
+    allowed = pairs[:, 1] == mjm.ngeom - 1
+    np.testing.assert_array_equal(m.nxn_geom_pair.numpy(), pairs)
+    np.testing.assert_array_equal(m.nxn_pairid.numpy()[:, 0], np.where(allowed, -1, -2))
+    np.testing.assert_array_equal(m.nxn_geom_pair_filtered.numpy(), pairs[allowed])
+    self.assertEqual(sum(m.geom_pair_type_count), 364)
+    self.assertEqual(max(m.geom_pair_type_count), 364)
+
   def test_M_tile_pattern(self):
     """Two 24-DOF chains: tile 1 holds DOFs of both, tile 2 only couples to the second chain."""
     links = "".join('<body><joint axis="0 1 0"/><geom size=".1"/>' for _ in range(24)) + "</body>" * 24
