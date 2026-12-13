@@ -482,6 +482,7 @@ def _mesh_ray_distance(mesh_data: MeshData, p: wp.vec3, direction: wp.vec3) -> f
     mesh_data.size,
     p,
     direction,
+    wp.inf,
   )
   return dist
 

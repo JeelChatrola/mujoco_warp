@@ -708,6 +708,7 @@ def ray_mesh(
   size: wp.vec3,
   pnt: wp.vec3,
   vec: wp.vec3,
+  best_dist: float,
 ) -> Tuple[float, wp.vec3]:
   """Returns the distance and normal for ray mesh intersections."""
   # bounding box test
@@ -752,7 +753,8 @@ def ray_mesh(
 
   node = root
   best = int(-1)
-  max_t = float(wp.inf)
+  # A closer geom may already have won. Use the same slack as for a hit in this mesh.
+  max_t = best_dist * 1.0001 + MJ_MINVAL
   while node >= 0:
     offset = bvh_aabb[node, 0] - pnt
     radius = bvh_aabb[node, 1] + pad
@@ -933,7 +935,17 @@ def _ray_geom_mesh(
   flg_static: bool,
   bodyexclude: int,
   geomid: int,
+  best_dist: float,
 ) -> Tuple[float, wp.vec3]:
+  # Most rays miss the sphere around a mesh or box. Apply ray_box's rejection
+  # before fetching material, visibility and orientation data.
+  type = geom_type[geomid]
+  if type == GeomType.MESH or type == GeomType.BOX:
+    size = geom_size[worldid % geom_size.shape[0], geomid]
+    sphere, _ = ray_sphere(geom_xpos_in[worldid, geomid], wp.dot(size, size), pnt, vec)
+    if sphere < 0.0:
+      return -1.0, wp.vec3()
+
   if not ray_eliminate(
     body_weldid,
     geom_bodyid,
@@ -948,7 +960,6 @@ def _ray_geom_mesh(
   ):
     pos = geom_xpos_in[worldid, geomid]
     mat = quat_to_mat(geom_xquat_in[worldid, geomid])
-    type = geom_type[geomid]
 
     if type == GeomType.MESH:
       return ray_mesh(
@@ -968,6 +979,7 @@ def _ray_geom_mesh(
         geom_size[worldid % geom_size.shape[0], geomid],
         pnt,
         vec,
+        best_dist,
       )
     elif type == GeomType.HFIELD:
       return ray_hfield(
@@ -1087,6 +1099,7 @@ def _ray(
         flg_static,
         bodyexclude[rayid],
         geomid,
+        min_dist,
       )
       if dist < 0:
         dist = MJ_MAXVAL
