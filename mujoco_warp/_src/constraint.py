@@ -455,7 +455,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
     eq_solref: wp.array2d[wp.vec2],
     eq_solimp: wp.array2d[vec5],
     eq_data: wp.array2d[vec12],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     eq_connect_adr: wp.array[int],
     # Data in:
     qvel_in: wp.array2d[float],
@@ -1521,7 +1521,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
     eq_solref: wp.array2d[wp.vec2],
     eq_solimp: wp.array2d[vec5],
     eq_data: wp.array2d[vec12],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     eq_wld_adr: wp.array[int],
     # Data in:
     qvel_in: wp.array2d[float],
@@ -2027,7 +2027,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     eq_solref: wp.array2d[wp.vec2],
     eq_solimp: wp.array2d[vec5],
     eq_data: wp.array2d[vec12],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     eq_flexstrain_adr: wp.array[int],
     flexstrain_J_rownnz: wp.array[int],
     flexstrain_J_rowadr: wp.array[int],
@@ -2244,7 +2244,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
         J_val = float(0.0)
         for k in range(npc):
           b = bodyids[k]
-          is_anc = (q_body == b) if parentids[k] == 0 else (body_isdofancestor[b, q] != 0)
+          is_anc = (q_body == b) if parentids[k] == 0 else body_isdofancestor[b, q]
           if is_anc:
             jacp = cdof_lin + wp.cross(cdof_ang, offsets[k])
             J_val += wp.dot(eig_world[k], jacp)
@@ -4026,7 +4026,7 @@ def _efc_contact_jac_sparse(cone_type: types.ConeType, nmaxdim: int, max_records
 def _rod_side_dof_jac_delta(
   # Model:
   body_rootid: wp.array[int],
-  body_isdofancestor: wp.array2d[int],
+  body_isdofancestor: wp.array2d[bool],
   # Data in:
   subtree_com_in: wp.array2d[wp.vec3],
   cdof_in: wp.array2d[wp.spatial_vector],
@@ -4058,7 +4058,7 @@ def _rod_side_dof_jac_delta(
     dr += dr_twist
   if active_rod:
     cdof = cdof_in[worldid, dofid]
-    if b0 >= 0 and body_isdofancestor[b0, dofid] != 0:
+    if b0 >= 0 and body_isdofancestor[b0, dofid]:
       dp0, dr0 = support.rod_contact_dof_delta(
         cdof,
         x0 - subtree_com_in[worldid, body_rootid[b0]],
@@ -4073,7 +4073,7 @@ def _rod_side_dof_jac_delta(
       )
       dp += dp0
       dr += dr0
-    if b1 >= 0 and body_isdofancestor[b1, dofid] != 0:
+    if b1 >= 0 and body_isdofancestor[b1, dofid]:
       dp1, dr1 = support.rod_contact_dof_delta(
         cdof,
         x1 - subtree_com_in[worldid, body_rootid[b1]],
@@ -4313,7 +4313,7 @@ def _efc_contact_jac_sparse_flex(
     flex_cellempty: wp.array[bool],
     flex_elem: wp.array[int],
     flex_vert0: wp.array[wp.vec3],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     flex_rod_has_twist: wp.array[bool],
     flex_rod_edgeadr: wp.array[int],
     flex_rod_edgenum: wp.array[int],
@@ -4922,7 +4922,7 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
     # Model:
     body_rootid: wp.array[int],
     geom_bodyid: wp.array[int],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     # Data in:
     ne_in: wp.array[int],
     nf_in: wp.array[int],
@@ -5127,7 +5127,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
     flex_cellempty: wp.array[bool],
     flex_elem: wp.array[int],
     flex_vert0: wp.array[wp.vec3],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     flex_rod_has_twist: wp.array[bool],
     flex_rod_edgeadr: wp.array[int],
     flex_rod_edgenum: wp.array[int],
