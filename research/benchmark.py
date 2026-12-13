@@ -90,7 +90,17 @@ def _summarize(out, name, case):
   paths = [out / tag for tag in ORDER]
   results = [json.loads((path / f"{name}.json").read_text()) for path in paths]
   states = [path / f"{name}.npz" for path in paths]
-  count, diff = _diff(states[0], states[1])
+  # Compare both validation runs of each revision. A single pair can hide a divergent world.
+  diff = {}
+  for i in (0, 3):
+    for j in (1, 2):
+      count, errors = _diff(states[i], states[j])
+      for field, error in errors.items():
+        diff[field] = max(error, diff.get(field, 0.0))
+  mismatches = []
+  for step, counts in enumerate(zip(*(r["contacts"] for r in results), strict=True), start=1):
+    if len(set(counts)) > 1:
+      mismatches.append({"step": step, **dict(zip(ORDER, counts, strict=True))})
   if case.readback and diff:
     raise RuntimeError(f"Readback mismatch in {name}: {diff}")
   record = {
@@ -99,7 +109,8 @@ def _summarize(out, name, case):
     "max_abs_error": diff,
     "base_repeat_error": _diff(states[0], states[3])[1],
     "patch_repeat_error": _diff(states[1], states[2])[1],
-    "contacts_equal": all(r["contacts"] == results[0]["contacts"] for r in results[1:]),
+    "contacts_equal": not mismatches,
+    "contact_mismatches": mismatches,
     "contact_range": [min(results[0]["contacts"]), max(results[0]["contacts"])],
   }
   for label, i, j in (("base", 0, 3), ("patch", 1, 2)):
