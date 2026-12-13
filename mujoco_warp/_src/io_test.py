@@ -554,6 +554,27 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.mesh_hulledge_vert.numpy(), mjm.mesh_hulledge_vert)
     np.testing.assert_array_equal(m.mesh_hulledge_id.numpy(), mjm.mesh_hulledge_id)
 
+  @parameterized.parameters(
+    '<contact><pair geom1="a" geom2="b"/></contact>', '<sensor><distance geom1="a" geom2="b" cutoff="1"/></sensor>'
+  )
+  def test_pair_table_needs_ids(self, extra):
+    """Retain actual pair IDs for explicit contacts and collision sensors."""
+    m = put_model(
+      mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <worldbody>
+          <geom name="a" size=".1"/>
+          <replicate count="254" offset=".3 0 0"><geom size=".1"/></replicate>
+          <body><freejoint/><geom name="b" size=".1"/></body>
+        </worldbody>
+        {extra}
+      </mujoco>
+    """)
+    )
+    self.assertEqual(m.nxn_contact_mask.size, 0)
+    self.assertIs(m.nxn_pairid, m.nxn_pairid_dense)
+    self.assertEqual(m.nxn_pairid.numpy()[254, int(extra.startswith("<sensor>"))], 0)
+
   def test_pair_table_across_chunks(self):
     """Only the moving sphere contacts the static boxes, including across row blocks."""
     mjm = mujoco.MjModel.from_xml_string("""
@@ -567,6 +588,10 @@ class IOTest(parameterized.TestCase):
       </mujoco>
     """)
     m = put_model(mjm)
+    self.assertNotIn("nxn_geom_pair", vars(m))
+    self.assertNotIn("nxn_pairid", vars(m))
+    self.assertEqual(m.nxn_pairid_dense.size, 0)
+    self.assertEqual(m.nxn_contact_mask.size, (m.ngeom * (m.ngeom - 1) // 2 + 7) // 8)
     pairs = np.column_stack(np.triu_indices(mjm.ngeom, 1))
     allowed = pairs[:, 1] == mjm.ngeom - 1
     np.testing.assert_array_equal(m.nxn_geom_pair.numpy(), pairs)

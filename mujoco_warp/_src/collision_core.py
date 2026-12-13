@@ -79,6 +79,25 @@ class Geom:
 
 
 @wp.func
+def packed_pairid(bits: wp.array[wp.uint8], idx: int) -> wp.vec2i:
+  enabled = (int(bits[idx >> 3]) >> (idx & 7)) & 1
+  return wp.vec2i(enabled - 2, -1)
+
+
+@wp.func
+def lookup_pairid(dense: wp.array[wp.vec2i], bits: wp.array[wp.uint8], idx: int) -> wp.vec2i:
+  if bits.shape[0] > 0:
+    return packed_pairid(bits, idx)
+  return dense[idx]
+
+
+@wp.kernel(enable_backward=False)
+def _expand_pairids(bits: wp.array[wp.uint8], out: wp.array[wp.vec2i]):
+  idx = wp.tid()
+  out[idx] = packed_pairid(bits, idx)
+
+
+@wp.func
 def hillclimb_hull(geom: Geom, local_dir: wp.vec3, imax: int, max_dist: float) -> int:
   """Returns the local id of the hull vertex furthest along local_dir, starting from imax.
 

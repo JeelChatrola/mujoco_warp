@@ -2062,6 +2062,32 @@ class CollisionTest(parameterized.TestCase):
       j = int(np.nonzero(match)[0][0])
       np.testing.assert_allclose(includemargin[j], mjd.contact.includemargin[i], atol=1e-6)
 
+  @parameterized.product(broadphase=list(BroadphaseType), nworld=(1, 2))
+  def test_packed_pair_ids(self, broadphase, nworld):
+    """Decode bits across row and byte boundaries for all broad phases."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <replicate count="257" offset=".2 0 0"><geom size=".09"/></replicate>
+          <geom size=".09" pos="51.2 0 0" contype="0" conaffinity="0"/>
+          <body pos="51.12 0 0"><freejoint/><geom size=".09"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.broadphase": broadphase},
+      nworld=nworld,
+      nconmax=8,
+      njmax=32,
+    )
+    self.assertGreater(m.nxn_contact_mask.size, 0)
+    mjw.collision(m, d)
+    self.assertEqual(int(d.nacon.numpy()[0]), 2 * nworld)
+    pairs = np.sort(d.contact.geom.numpy()[: 2 * nworld], axis=1)
+    self.assertEqual(np.sum(np.all(pairs == [255, 258], axis=1)), nworld)
+    self.assertEqual(np.sum(np.all(pairs == [256, 258], axis=1)), nworld)
+    self.assertNotIn("nxn_pairid", vars(m))
+
   @parameterized.parameters(list(BroadphaseType))
   def test_contact_pair(self, broadphase):
     """Tests contact pair."""
