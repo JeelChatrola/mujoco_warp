@@ -223,7 +223,8 @@ def create_solver_context(
     inertia_scale=wp.empty((nworld,), dtype=float),
     cone_coef=wp.empty((nworld, njmax), dtype=types.vec6) if alloc_cone_rows else None,
     # tile-loaded in whole chunks, like efc.D
-    cone_weight=wp.empty((nworld, d.njmax_pad), dtype=float) if alloc_cone_rows else None,
+    # Tiled dense Hessian assembly loads complete rows before masking inactive and non-cone weights.
+    cone_weight=wp.zeros((nworld, d.njmax_pad), dtype=float) if alloc_cone_rows else None,
     cone_base=wp.empty((nworld, njmax), dtype=int) if alloc_cone_rows else None,
     nsolving=wp.empty((1,), dtype=int),
     qfrc_smooth_eff=wp.zeros((nworld, nv_pad), dtype=float) if m.opt.integrator == types.IntegratorType.DISCRETE else None,
@@ -4484,7 +4485,11 @@ def _update_gradient_init_h_sparse(
 
     # the sectors starting in row i, from the one holding its diagonal (the block starts on a
     # sector, n being a multiple of 4)
-    first_sector = wp.max((i * n + sector - 1) // sector, (i * n + i) // sector)
+    # A single-tile Cholesky loads the complete square before factoring its upper triangle.
+    # Initialize all sectors in that case, including those wholly below the diagonal.
+    first_sector = (i * n + sector - 1) // sector
+    if nv > wp.static(types.H_ONE_TILE_MAX):
+      first_sector = wp.max(first_sector, (i * n + i) // sector)
     last_sector = (row_end - 1) // sector
     for s in range(first_sector, last_sector + 1):
       e = s * sector + lane
