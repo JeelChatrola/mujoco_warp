@@ -195,8 +195,9 @@ class ConstraintTest(parameterized.TestCase):
     cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
     nworld=(1, 2),
     block_dim=(64, 128),
+    deterministic=(False, True),
   )
-  def test_sparse_contact_jac_shared_ancestor(self, cone, nworld, block_dim):
+  def test_sparse_contact_jac_shared_ancestor(self, cone, nworld, block_dim, deterministic):
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -239,6 +240,7 @@ class ConstraintTest(parameterized.TestCase):
       qvel_noise=0.5,
     )
     m.block_dim.contact_jac_sparse = block_dim
+    m.opt.deterministic = deterministic
     self.assertTrue(m.is_sparse)
     self.assertEqual(mjd.ncon, 1)
 
@@ -293,13 +295,41 @@ class ConstraintTest(parameterized.TestCase):
       self.assertFalse(np.allclose(J_dense[0], J_dense[1]))
       self.assertFalse(np.allclose(efc_vel[0, :nefc], efc_vel[1, :nefc]))
 
+  @absltest.skipIf(not wp.get_device().is_cuda, "Contact shuffles require CUDA.")
+  def test_contact_lane_reduction(self):
+    """Check rounding after cancellation across bin boundaries and a partial last warp."""
+
+    @wp.kernel(module="unique", module_options={"enable_backward": False, "deterministic": wp.DeterministicMode.RUN_TO_RUN})
+    def reduce(values_in: wp.array2d[float], reference_out: wp.array[float], actual_out: wp.array[float]):
+      row, lane = wp.tid()
+      value = values_in[row, lane]
+      wp.atomic_add(reference_out, row, value)
+      total = constraint._sum_contact_lanes(value)
+      if lane == 0:
+        actual_out[row] = total
+
+    rng = np.random.default_rng(123)
+    values = np.ldexp(rng.standard_normal((257, 8)), rng.integers(-40, 10, size=(257, 8))).astype(np.float32)
+    values[::2, 1] = -values[::2, 0]
+    values[::2, 3] = -values[::2, 2]
+    values[::3, 4:] = 0.0
+    reference = wp.zeros(len(values), dtype=float)
+    actual = wp.full(len(values), wp.inf, dtype=float)
+    wp.launch(reduce, dim=values.shape, block_dim=64, inputs=[wp.array(values)], outputs=[reference, actual])
+    np.testing.assert_array_equal(actual.numpy(), reference.numpy())
+
   @parameterized.product(
     cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
     nworld=(1, 2),
-    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    layout=(
+      (mujoco.mjtJacobian.mjJAC_DENSE, False),
+      (mujoco.mjtJacobian.mjJAC_SPARSE, False),
+      (mujoco.mjtJacobian.mjJAC_SPARSE, True),
+    ),
   )
-  def test_contact_row_stride(self, cone, nworld, jacobian):
+  def test_contact_row_stride(self, cone, nworld, layout):
     """Active contact rows match MuJoCo across launch widths and heterogeneous worlds."""
+    jacobian, deterministic = layout
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -349,6 +379,7 @@ class ConstraintTest(parameterized.TestCase):
       qvel_noise=0.1,
       overrides={"opt.cone": cone, "opt.jacobian": jacobian},
     )
+    m.opt.deterministic = deterministic
     # the rows in world order (islands disabled)
     m.opt.disableflags |= int(DisableBit.ISLAND)
     qpos = np.tile(mjm.qpos0, (nworld, 1))
