@@ -69,12 +69,12 @@ class MeshData:
   bvh_child: wp.array[wp.vec2i]
   bvh_nodeid: wp.array[int]
   bvh_aabb: wp.array2d[wp.vec3]
-  bvh_next: wp.array[int]
   mesh_vertadr: wp.array[int]
   mesh_vert: wp.array[wp.vec3]
   mesh_faceadr: wp.array[int]
   mesh_bvhadr: wp.array[int]
   mesh_face: wp.array[wp.vec3i]
+  bvh_next: wp.array[int]
   data_id: int
   pos: wp.vec3
   mat: wp.mat33
@@ -489,12 +489,12 @@ def sdf(type: int, p: wp.vec3, attr: vec_pluginattr, sdf_type: int, volume_data:
       mesh_data.bvh_child,
       mesh_data.bvh_nodeid,
       mesh_data.bvh_aabb,
-      mesh_data.bvh_next,
       mesh_data.mesh_vertadr,
       mesh_data.mesh_faceadr,
       mesh_data.mesh_bvhadr,
       mesh_data.mesh_vert,
       mesh_data.mesh_face,
+      mesh_data.bvh_next,
       mesh_data.data_id,
       mesh_data.pos,
       mesh_data.mat,
@@ -508,12 +508,12 @@ def sdf(type: int, p: wp.vec3, attr: vec_pluginattr, sdf_type: int, volume_data:
         mesh_data.bvh_child,
         mesh_data.bvh_nodeid,
         mesh_data.bvh_aabb,
-        mesh_data.bvh_next,
         mesh_data.mesh_vertadr,
         mesh_data.mesh_faceadr,
         mesh_data.mesh_bvhadr,
         mesh_data.mesh_vert,
         mesh_data.mesh_face,
+        mesh_data.bvh_next,
         mesh_data.data_id,
         mesh_data.pos,
         mesh_data.mat,
@@ -561,12 +561,12 @@ def sdf_grad(
       mesh_data.bvh_child,
       mesh_data.bvh_nodeid,
       mesh_data.bvh_aabb,
-      mesh_data.bvh_next,
       mesh_data.mesh_vertadr,
       mesh_data.mesh_faceadr,
       mesh_data.mesh_bvhadr,
       mesh_data.mesh_vert,
       mesh_data.mesh_face,
+      mesh_data.bvh_next,
       mesh_data.data_id,
       mesh_data.pos,
       mesh_data.mat,
@@ -804,7 +804,6 @@ def _sdf_narrowphase(
   bvh_child: wp.array[wp.vec2i],
   bvh_nodeid: wp.array[int],
   bvh_aabb: wp.array2d[wp.vec3],
-  bvh_next: wp.array[int],
   oct_child: wp.array[vec8i],
   oct_aabb: wp.array2d[wp.vec3],
   oct_coeff: wp.array[vec8],
@@ -852,6 +851,7 @@ def _sdf_narrowphase(
   pair_friction: wp.array2d[vec5],
   plugin: wp.array[int],
   plugin_attr: wp.array[vec_pluginattr],
+  bvh_next: wp.array[int],
   geom_plugin_index: wp.array[int],
   mesh_graphvert: wp.array[wp.vec3],
   # Data in:
@@ -1134,7 +1134,6 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       m.bvh_child,
       m.bvh_nodeid,
       m.bvh_aabb,
-      m.bvh_next,
       m.oct_child,
       m.oct_aabb,
       m.oct_coeff,
@@ -1182,6 +1181,7 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       m.pair_friction,
       m.plugin,
       m.plugin_attr,
+      m.bvh_next,
       m.geom_plugin_index,
       m.mesh_graphvert,
       d.geom_xpos,
