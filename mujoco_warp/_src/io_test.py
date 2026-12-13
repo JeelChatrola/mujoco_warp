@@ -554,6 +554,65 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.mesh_hulledge_vert.numpy(), mjm.mesh_hulledge_vert)
     np.testing.assert_array_equal(m.mesh_hulledge_id.numpy(), mjm.mesh_hulledge_id)
 
+  def test_sparse_factor_layout(self):
+    """Preserve factor order across compact and sparse blocks."""
+    mjm = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <worldbody>
+          <body><freejoint/><geom size=".05"/></body>
+          <replicate count="2" offset="0 1 0">
+            <body>
+              <joint/><geom size=".03"/>
+              <replicate count="22" offset=".1 0 0">
+                <body>
+                  <joint type="ball"/><geom size=".03"/>
+                  <body><joint/><geom size=".03"/></body>
+                </body>
+              </replicate>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m = mjwarp.put_model(mjm)
+    block = m.qLD_block_adr.numpy()
+    self.assertTrue(np.any(block == types.Q_LD_BLOCK_COMPACT))
+    self.assertTrue(np.any(block == types.Q_LD_BLOCK_SPARSE))
+    levels = {}
+    pairs, pair_adr, level_adr = [], [], [0]
+    for first, num in io._m_blocks(mjm):
+      if block[first] != types.Q_LD_BLOCK_SPARSE:
+        continue
+      rows = sorted(range(first, first + num), key=lambda k: mjm.M_rownnz[k])
+      prev = 0
+      for k in rows:
+        if mjm.M_rownnz[k] != prev:
+          pair_adr.append(len(pairs))
+        prev = mjm.M_rownnz[k]
+        pairs.extend((k, j) for j in range(prev))
+      pair_adr.append(len(pairs))
+      level_adr.append(len(pair_adr))
+      for k in range(first, first + num):
+        i = mjm.dof_parentid[k]
+        adr = mjm.M_rowadr[k] + mjm.M_rownnz[k] - 2
+        while i >= 0:
+          levels.setdefault(mjm.M_rownnz[i], []).append((i, k, adr))
+          i = mjm.dof_parentid[i]
+          adr -= 1
+    np.testing.assert_array_equal(m.qLD_fused_level_adr.numpy(), level_adr)
+    np.testing.assert_array_equal(m.qLD_fused_pair_adr.numpy(), pair_adr)
+    np.testing.assert_array_equal(m.qLD_fused_pairs.numpy(), pairs)
+
+    offset = 0
+    for key, view in zip(sorted(levels), m.qLD_updates, strict=True):
+      self.assertEqual(view.ptr, m.qLD_all_updates.ptr + offset * wp.types.type_size_in_bytes(wp.vec3i))
+      np.testing.assert_array_equal(view.numpy(), levels[key])
+      offset += view.size
+    self.assertEqual(offset, m.qLD_all_updates.size)
+    np.testing.assert_array_equal(m.qLD_level_offsets.numpy(), np.cumsum([0, *(len(levels[k]) for k in sorted(levels))]))
+
   @parameterized.parameters(64, 65)
   def test_mass_addresses(self, copies):
     """Check the dense Newton threshold and gather addresses for sibling DOFs."""

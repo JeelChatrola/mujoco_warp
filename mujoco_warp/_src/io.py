@@ -1839,54 +1839,53 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     if mjm.dof_parentid[i] >= 0:
       m.dof_subtreenum[mjm.dof_parentid[i]] += m.dof_subtreenum[i]
   sparse_blocks = [(start, size) for start, size in _m_blocks(mjm) if _lay["dof_adr"][start] == types.Q_LD_BLOCK_SPARSE]
-  level_adr, pair_adr, pairs = [0], [], []
+  # Rows at a depth share their width and remain in DOF order. Expand the
+  # CSR row and local column indices without constructing one Python tuple per entry.
+  level_adr, pair_adr, row_order = [0], [], []
+  offset = 0
   for start, size in sparse_blocks:
     depth = mjm.M_rownnz[start : start + size] - 1
-    for level in range(int(depth.max()) + 1):
-      pair_adr.append(len(pairs))
-      for i in np.flatnonzero(depth == level) + start:
-        pairs.extend((i, j) for j in range(mjm.M_rownnz[i]))
-    pair_adr.append(len(pairs))
+    row_order.append(np.argsort(depth, kind="stable").astype(np.int32) + start)
+    counts = np.bincount(depth)
+    pair_adr.append(offset)
+    pair_adr.extend((offset + np.cumsum(counts * np.arange(1, counts.size + 1))).tolist())
+    offset = pair_adr[-1]
     level_adr.append(len(pair_adr))
+  pairs = np.empty((offset, 2), dtype=np.int32)
+  if offset:
+    rows = np.concatenate(row_order)
+    widths = mjm.M_rownnz[rows]
+    pairs[:, 0] = np.repeat(rows, widths)
+    pairs[:, 1] = np.arange(offset, dtype=np.int32)
+    pairs[:, 1] -= np.repeat(np.cumsum(widths, dtype=np.int32) - widths, widths)
   m.qLD_fused_level_adr = level_adr
   m.qLD_fused_pair_adr = pair_adr
-  m.qLD_fused_pairs = np.array(pairs, dtype=np.int32).reshape(-1, 2)
+  m.qLD_fused_pairs = pairs
   # Match block width to the average number of factor entries per dependency level.
   nlevel = max(1, len(pair_adr) - len(sparse_blocks))
   mean_width = max(1, (len(pairs) + nlevel - 1) // nlevel)
   m.block_dim.factor_LD_sparse_fused = max(64, min(512, 1 << (mean_width - 1).bit_length()))
 
-  # Group sparse LDL updates by tree depth. Block-path DOFs never touch the LDL region.
-  sparse_updates, dof_depth = {}, np.zeros(mjm.nv, dtype=int) - 1
-
-  for k in range(mjm.nv):
-    # skip diagonal rows
-    if mjm.M_rownnz[k] == 1:
-      continue
-    dof_depth[k] = dof_depth[mjm.dof_parentid[k]] + 1
-    if _lay["dof_adr"][k] != types.Q_LD_BLOCK_SPARSE:
-      continue
-    i = mjm.dof_parentid[k]
-    diag_k = mjm.M_rowadr[k] + mjm.M_rownnz[k] - 1
-    Madr_ki = diag_k - 1
-    while i > -1:
-      sparse_updates.setdefault(dof_depth[i], []).append((i, k, Madr_ki))
-      i = mjm.dof_parentid[i]
-      Madr_ki -= 1
-  m.qLD_updates = tuple(wp.array(sparse_updates[i], dtype=wp.vec3i) for i in sorted(sparse_updates))
-
-  # Build concatenated updates for fused kernel
-  all_updates_flat = []
-  level_offsets = [0]
-  for level in sorted(sparse_updates):
-    all_updates_flat.extend(sparse_updates[level])
-    level_offsets.append(len(all_updates_flat))
-  m.qLD_all_updates = all_updates_flat if all_updates_flat else [(0, 0, 0)]
+  # One update for each off-diagonal entry of a sparse block. The column
+  # identifies the ancestor. A stable depth sort preserves the old parent
+  # walk's increasing descendant order within each level.
+  m.M_hinit_i = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.M_rownnz)
+  addr = np.empty(0, dtype=np.int32)
+  if sparse_blocks:
+    sparse = _lay["dof_adr"] == types.Q_LD_BLOCK_SPARSE
+    addr = np.flatnonzero(sparse[m.M_hinit_i] & (m.M_hinit_i != mjm.M_colind)).astype(np.int32)
+  if addr.size:
+    level = mjm.M_rownnz[mjm.M_colind[addr]] - 1
+    addr = addr[np.argsort(level, kind="stable")]
+    counts = np.bincount(level)
+    level_offsets = np.cumsum(np.r_[0, counts[counts > 0]], dtype=np.int32)
+    m.qLD_all_updates = np.column_stack((mjm.M_colind[addr], m.M_hinit_i[addr], addr))
+  else:
+    m.qLD_all_updates = np.zeros((1, 3), dtype=np.int32)
+    level_offsets = np.array([0], dtype=np.int32)
   m.qLD_level_offsets = level_offsets
 
-  # Large Newton systems scatter CSR entries directly. Only the small Hessian
-  # initialization kernel needs a dense address table.
-  m.M_hinit_i = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.M_rownnz)
+  # Only small Hessian initialization kernels need a dense address table.
   nlookup = mjm.nv if mjm.nv <= types.CHOLESKY_LARGE_DIM else 0
   m.M_dense_adr = np.full((nlookup, nlookup), -1, dtype=np.int32)
   if nlookup:
@@ -2412,6 +2411,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     if warp_util.is_array_spec(f.type):
       batch_size = batch_sizes.get(f.name, 1)
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
+
+  # The level-wise and fused solvers share a single device allocation.
+  m.qLD_updates = tuple(
+    m.qLD_all_updates[int(lo) : int(hi)] for lo, hi in zip(level_offsets[:-1], level_offsets[1:], strict=True)
+  )
 
   warp_util.mark_batched(m)
   return m
