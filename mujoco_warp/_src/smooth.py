@@ -21,6 +21,8 @@ import warp as wp
 from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
+from mujoco_warp._src.binned import bin_add
+from mujoco_warp._src.binned import bin_value
 from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.island import is_repeated_fixed_support_efc
 from mujoco_warp._src.types import MJ_MAXVAL
@@ -2596,7 +2598,7 @@ def transform_force(force: wp.vec3, torque: wp.vec3, offset: wp.vec3) -> wp.spat
 
 
 @cache_kernel
-def _cfrc_ext_contact(deterministic: bool = False):
+def _cfrc_ext_contact(use_bins: bool, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2621,6 +2623,9 @@ def _cfrc_ext_contact(deterministic: bool = False):
     nacon_in: wp.array[int],
     # Data out:
     cfrc_ext_out: wp.array2d[wp.spatial_vector],
+    # Out:
+    scale_out: wp.array3d[int],
+    wrench_out: wp.array2d[wp.spatial_vector],
   ):
     contactid = wp.tid()
 
@@ -2657,16 +2662,101 @@ def _cfrc_ext_contact(deterministic: bool = False):
 
     pos = contact_pos_in[contactid]
 
-    # contact force on bodies
-    if id1:
-      com1 = subtree_com_in[worldid, body_rootid[id1]]
-      wp.atomic_sub(cfrc_ext_out[worldid], id1, support.transform_force(force, com1 - pos))
+    if wp.static(use_bins):
+      # Find the leading base-8192 bin for each component before summing.
+      for side in range(2):
+        body = id1 if side == 0 else id2
+        if body:
+          com = subtree_com_in[worldid, body_rootid[body]]
+          wrench = support.transform_force(force, com - pos)
+          if side == 0:
+            wrench = -wrench
+          wrench_out[contactid, side] = wrench
+          for k in range(6):
+            if wrench[k] != 0.0:
+              index = bin_add(wp.vec4l(), wrench[k])[0]
+              wp.atomic_min(scale_out, worldid, body, k, int(index))
+    else:
+      # contact force on bodies
+      if id1:
+        com1 = subtree_com_in[worldid, body_rootid[id1]]
+        wp.atomic_sub(cfrc_ext_out[worldid], id1, support.transform_force(force, com1 - pos))
 
-    if id2:
-      com2 = subtree_com_in[worldid, body_rootid[id2]]
-      wp.atomic_add(cfrc_ext_out[worldid], id2, support.transform_force(force, com2 - pos))
+      if id2:
+        com2 = subtree_com_in[worldid, body_rootid[id2]]
+        wp.atomic_add(cfrc_ext_out[worldid], id2, support.transform_force(force, com2 - pos))
 
   return kernel
+
+
+@wp.kernel
+def _add_contact_wrenches(
+  # Model:
+  geom_bodyid: wp.array[int],
+  # Data in:
+  contact_geom_in: wp.array[wp.vec2i],
+  contact_efc_address_in: wp.array2d[int],
+  contact_worldid_in: wp.array[int],
+  nacon_in: wp.array[int],
+  # In:
+  scale_in: wp.array3d[int],
+  wrench_in: wp.array2d[wp.spatial_vector],
+  # Out:
+  total_out: wp.array3d[wp.int64],
+):
+  """Sum three aligned digits as a single signed integer per component."""
+  cid = wp.tid()
+  if cid >= nacon_in[0]:
+    return
+  geom = contact_geom_in[cid]
+  if geom[0] < 0 or geom[1] < 0 or contact_efc_address_in[cid, 0] < 0:
+    return
+  worldid = contact_worldid_in[cid]
+  for side in range(2):
+    body = geom_bodyid[geom[side]]
+    if body:
+      wrench = wrench_in[cid, side]
+      for k in range(6):
+        value = wrench[k]
+        if value != 0.0:
+          scale = scale_in[worldid, body, k]
+          if scale < 0:
+            if not wp.isfinite(value):
+              # NaN or opposite infinities set both bits.
+              flags = 3 if wp.isnan(value) else (1 if value > 0.0 else 2)
+              wp.atomic_or(total_out, worldid, body, k, wp.int64(flags))  # kernel_analyzer: ignore[atomic]
+          else:
+            digits = bin_add(wp.vec4l(), value)
+            shift = int(digits[0]) - scale
+            unit = wp.int64(8192)
+            if shift < 3:
+              n = digits[1]
+              if shift < 2:
+                n = n * unit + digits[2]
+              if shift < 1:
+                n = n * unit + digits[3]
+              wp.atomic_add(total_out, worldid, body, k, n)  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel
+def _finish_contact_wrenches(
+  # In:
+  scale_in: wp.array3d[int],
+  total_in: wp.array3d[wp.int64],
+  # Data out:
+  cfrc_ext_out: wp.array2d[wp.spatial_vector],
+):
+  worldid, body = wp.tid()
+  wrench = wp.spatial_vector()
+  for k in range(6):
+    scale = scale_in[worldid, body, k]
+    if scale < 32:
+      n = total_in[worldid, body, k]
+      if scale < 0:
+        wrench[k] = wp.nan if n == wp.int64(3) else (wp.inf if n == wp.int64(1) else -wp.inf)
+      else:
+        wrench[k] = bin_value(wp.vec4l(wp.int64(scale), wp.int64(0), wp.int64(0), n))
+  cfrc_ext_out[worldid, body] = cfrc_ext_out[worldid, body] + wrench
 
 
 @cache_kernel
@@ -3035,27 +3125,45 @@ def rne_postconstraint(
     )
 
   # cfrc_ext += contacts
-  wp.launch(
-    _cfrc_ext_contact(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-    dim=(d.naconmax,),
-    inputs=[
-      m.opt.cone,
-      m.body_rootid,
-      m.geom_bodyid,
-      d.subtree_com,
-      d.contact.pos,
-      d.contact.frame,
-      d.contact.friction,
-      d.contact.dim,
-      d.contact.geom,
-      d.contact.efc_address,
-      d.contact.worldid,
-      d.contact.adhesion,
-      d.efc.force,
-      d.nacon,
-    ],
-    outputs=[d.cfrc_ext],
-  )
+  if d.naconmax:
+    deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+    # A term occupies at most 38 magnitude bits. Even two contributions per
+    # contact fit in a signed 64-bit sum below 2^24 contacts. Keep the record
+    # path for larger capacities or very few contacts per body.
+    use_bins = deterministic and d.naconmax < (1 << 24) and 3 * d.nworld * m.nbody <= 4 * d.naconmax
+    scale = wp.full((d.nworld, m.nbody, 6), 32, dtype=int) if use_bins else None
+    wrench = wp.empty((d.naconmax, 2), dtype=wp.spatial_vector) if use_bins else None
+    wp.launch(
+      _cfrc_ext_contact(use_bins, deterministic),
+      dim=(d.naconmax,),
+      inputs=[
+        m.opt.cone,
+        m.body_rootid,
+        m.geom_bodyid,
+        d.subtree_com,
+        d.contact.pos,
+        d.contact.frame,
+        d.contact.friction,
+        d.contact.dim,
+        d.contact.geom,
+        d.contact.efc_address,
+        d.contact.worldid,
+        d.contact.adhesion,
+        d.efc.force,
+        d.nacon,
+      ],
+      outputs=[d.cfrc_ext, scale, wrench],
+    )
+
+    if use_bins:
+      total = wp.zeros((d.nworld, m.nbody, 6), dtype=wp.int64)
+      wp.launch(
+        _add_contact_wrenches,
+        dim=d.naconmax,
+        inputs=[m.geom_bodyid, d.contact.geom, d.contact.efc_address, d.contact.worldid, d.nacon, scale, wrench],
+        outputs=[total],
+      )
+      wp.launch(_finish_contact_wrenches, dim=(d.nworld, m.nbody), inputs=[scale, total], outputs=[d.cfrc_ext])
 
   # cfrc_ext += spatial tendons
   if m.ntendon > 0:

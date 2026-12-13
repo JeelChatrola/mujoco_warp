@@ -1285,6 +1285,54 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.array_equal(actual[0], actual[1]))
 
+  @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"))
+  def test_deterministic_contact_wrenches(self, nworld, cone):
+    """Wrenches on both moving bodies are invariant to a permutation of the contact buffer."""
+    spheres = "".join(f'<geom size=".009" pos="{(i - 24) * 0.02} 0 -.001" mass=".01"/>' for i in range(48))
+    mjm, mjd, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="{cone}"/>
+        <worldbody>
+          <body><freejoint/><geom type="box" size=".5 .1 .01" mass="10"/></body>
+          <body pos="0 0 .019"><freejoint/>{spheres}</body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=64,
+      njmax=256,
+    )
+    mjd.qvel[-6:] = [0.132, -0.415, -0.015, 0.004, 0.018, -0.028]
+    mjd.xfrc_applied[-1] = np.arange(6) * 0.035 - 0.123
+    mujoco.mj_forward(mjm, mjd)
+    mujoco.mj_rnePostConstraint(mjm, mjd)
+    self.assertEqual(mjd.ncon, 48)
+    m.opt.deterministic = True
+    d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=64, njmax=256)
+    if nworld == 2:
+      forces = d.efc.force.numpy()
+      forces[1] *= 0.25
+      d.efc.force.assign(forces)
+    d.cfrc_ext.fill_(wp.inf)
+    mjw.rne_postconstraint(m, d)
+    expected = d.cfrc_ext.numpy().copy()
+    np.testing.assert_allclose(expected[0], mjd.cfrc_ext, atol=2e-5, rtol=2e-5)
+    if nworld == 2:
+      self.assertFalse(np.array_equal(expected[0], expected[1]))
+
+    count = nworld * mjd.ncon
+    order = np.random.default_rng(0).permutation(count)
+    for key in ("pos", "frame", "friction", "dim", "geom", "efc_address", "worldid", "adhesion"):
+      field = getattr(d.contact, key)
+      values = field.numpy().copy()
+      values[:count] = values[order]
+      field.assign(values)
+
+    d.cfrc_ext.fill_(wp.inf)
+    mjw.rne_postconstraint(m, d)
+    np.testing.assert_array_equal(d.cfrc_ext.numpy(), expected)
+
   def test_rne_postconstraint_external_forces(self):
     """Tests that forces not transmitted through joints are external."""
     xml = """
