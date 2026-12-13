@@ -3147,12 +3147,41 @@ def _scatter_qfrc_blocks():
   return scatter
 
 
+@wp.func
+def _add_constraint_force(
+  # Data in:
+  efc_J_rownnz_in: wp.array2d[int],
+  efc_J_rowadr_in: wp.array2d[int],
+  efc_J_colind_in: wp.array3d[int],
+  efc_J_in: wp.array3d[float],
+  efc_force_in: wp.array2d[float],
+  # In:
+  worldid: int,
+  tid: int,
+  head: int,
+  nrow: int,
+  # Data out:
+  qfrc_constraint_out: wp.array2d[float],
+):
+  # Each column appears once in the shared support of these consecutive rows.
+  width = efc_J_rownnz_in[worldid, head]
+  adr = efc_J_rowadr_in[worldid, head]
+  for col in range(tid, width, wp.block_dim()):
+    sparseid = adr + col
+    dofid = efc_J_colind_in[worldid, 0, sparseid]
+    value = float(0.0)
+    for row in range(nrow):
+      value += efc_J_in[worldid, 0, sparseid + row * width] * efc_force_in[worldid, head + row]
+    qfrc_constraint_out[worldid, dofid] = qfrc_constraint_out[worldid, dofid] + value
+  # A subsequent constraint can write the same dof from another lane.
+  tile_sync()
+
+
 @cache_kernel
-def _update_constraint_init_qfrc_constraint_blocks(block_dim: int, max_records: int = 0, deterministic: bool = False):
+def _update_constraint_init_qfrc_constraint_blocks(block_dim: int, deterministic: bool = False):
   module_options = {"enable_backward": False, "block_dim": block_dim}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
   scatter = _scatter_qfrc_blocks()
 
   # bound registers to fit block_dim when launching larger than the block_dim=32 occupancy probe
@@ -3182,30 +3211,53 @@ def _update_constraint_init_qfrc_constraint_blocks(block_dim: int, max_records: 
     if state_changed_count_in[worldid] == 0:
       return
 
-    scatter(
-      efc_jtdaj_adr_in,
-      efc_jtdaj_nrow_in,
-      efc_jtdaj_nblock_in,
-      efc_J_rownnz_in,
-      efc_J_rowadr_in,
-      efc_J_colind_in,
-      efc_J_in,
-      efc_force_in,
-      njmax_in,
-      worldid,
-      tid,
-      qfrc_constraint_out,
-    )
+    if wp.static(deterministic):
+      for blockid in range(wp.min(efc_jtdaj_nblock_in[worldid], njmax_in)):
+        head = efc_jtdaj_adr_in[worldid, blockid]
+        nrow = efc_jtdaj_nrow_in[worldid, blockid]
+        active = bool(False)
+        for r in range(nrow):
+          if efc_force_in[worldid, head + r] != 0.0:
+            active = True
+            break
+        if not active:
+          continue
+        _add_constraint_force(
+          efc_J_rownnz_in,
+          efc_J_rowadr_in,
+          efc_J_colind_in,
+          efc_J_in,
+          efc_force_in,
+          worldid,
+          tid,
+          head,
+          nrow,
+          qfrc_constraint_out,
+        )
+    else:
+      scatter(
+        efc_jtdaj_adr_in,
+        efc_jtdaj_nrow_in,
+        efc_jtdaj_nblock_in,
+        efc_J_rownnz_in,
+        efc_J_rowadr_in,
+        efc_J_colind_in,
+        efc_J_in,
+        efc_force_in,
+        njmax_in,
+        worldid,
+        tid,
+        qfrc_constraint_out,
+      )
 
   return kernel
 
 
 @cache_kernel
-def _update_constraint_init_qfrc_constraint_sparse(max_records: int, deterministic: bool = False):
+def _update_constraint_init_qfrc_constraint_sparse(deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -3232,17 +3284,25 @@ def _update_constraint_init_qfrc_constraint_sparse(max_records: int, determinist
     if state_changed_count_in[worldid] == 0:
       return
 
-    for efcid in range(tid, wp.min(nefc_in[worldid], njmax_in), efc_stride):
-      force = efc_force_in[worldid, efcid]
-      if force == 0.0:
-        continue
+    if wp.static(deterministic):
+      for row in range(wp.min(nefc_in[worldid], njmax_in)):
+        if efc_force_in[worldid, row] != 0.0:
+          _add_constraint_force(
+            efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, efc_force_in, worldid, tid, row, 1, qfrc_constraint_out
+          )
+    else:
+      for efcid in range(tid, wp.min(nefc_in[worldid], njmax_in), efc_stride):
+        force = efc_force_in[worldid, efcid]
+        if force == 0.0:
+          continue
 
-      rownnz = efc_J_rownnz_in[worldid, efcid]
-      rowadr = efc_J_rowadr_in[worldid, efcid]
-      for i in range(rownnz):
-        sparseid = rowadr + i
-        colind = efc_J_colind_in[worldid, 0, sparseid]
-        wp.atomic_add(qfrc_constraint_out[worldid], colind, efc_J_in[worldid, 0, sparseid] * force)
+        rownnz = efc_J_rownnz_in[worldid, efcid]
+        rowadr = efc_J_rowadr_in[worldid, efcid]
+        for i in range(rownnz):
+          sparseid = rowadr + i
+          colind = efc_J_colind_in[worldid, 0, sparseid]
+          value = efc_J_in[worldid, 0, sparseid] * force
+          wp.atomic_add(qfrc_constraint_out[worldid], colind, value)  # kernel_analyzer: ignore[atomic]
 
   return kernel
 
@@ -3872,13 +3932,15 @@ def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | Invers
 
 def _update_qfrc_constraint_rows(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, changed: wp.array):
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  # a deterministic launch gives each thread one row, which adds one record per non-zero
-  max_records = min(m.nv, m.max_efc_J_rownnz) if det_atomics else 0
-  kernel = _update_constraint_init_qfrc_constraint_sparse(max_records, det_atomics)
-  efc_stride = d.njmax if det_atomics else efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel)
+  kernel = _update_constraint_init_qfrc_constraint_sparse(det_atomics)
+  if det_atomics:
+    efc_stride = 32 if d.qacc.device.is_cuda else 1
+  else:
+    efc_stride = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel)
   wp.launch(
     kernel,
     dim=(d.nworld, efc_stride),
+    block_dim=efc_stride if det_atomics else 0,
     inputs=[
       d.nefc,
       d.efc.J_rownnz,
@@ -3898,17 +3960,16 @@ def _update_qfrc_constraint_rows(m: types.Model, d: types.Data, ctx: SolverConte
 def _update_qfrc_constraint_blocks(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, changed: wp.array):
   device = d.qacc.device
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  # one thread block per world, sized for a single resident wave: more waves only add scan barriers
+  # One block per world. The ordered path visits one constraint group at a time.
   block_dim = 1
-  if device.is_cuda:
-    # probe at block_dim=32; the launch kernel caps registers to fit block_dim via launch_bounds
-    probe = _update_constraint_init_qfrc_constraint_blocks(32, 1 if det_atomics else 0, det_atomics)
+  if device.is_cuda and det_atomics:
+    block_dim = 32
+  elif device.is_cuda:
+    probe = _update_constraint_init_qfrc_constraint_blocks(32, False)
     block_size, _ = wp.get_suggested_block_size(probe, device)
     block_dim = max(1, min(block_size, efc_threads_per_world(d.nworld, d.njmax, device, probe, num_waves=1)))
-  # a pass gives each thread at most one block's worth of columns
-  max_records = ceil(d.njmax / block_dim) * m.max_efc_J_rownnz if det_atomics else 0
   wp.launch(
-    _update_constraint_init_qfrc_constraint_blocks(block_dim, max_records, det_atomics),
+    _update_constraint_init_qfrc_constraint_blocks(block_dim, det_atomics),
     dim=(d.nworld, block_dim),
     inputs=[
       d.efc.jtdaj_adr,
