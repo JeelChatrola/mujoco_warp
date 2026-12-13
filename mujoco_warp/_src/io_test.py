@@ -654,6 +654,48 @@ class IOTest(parameterized.TestCase):
     with self.assertWarns(DeprecationWarning):
       mjwarp.put_data(mjm, mujoco.MjData(mjm), nvmax=4)
 
+  @parameterized.parameters((1, 6), (2, 12), (128, 12))
+  def test_independent_contact_chains(self, count, expected):
+    """The deepest compatible bodies can be in separate trees or on a fixed support."""
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" contype="2" conaffinity="1"/>
+          <replicate count="{count}" offset="1 0 0">
+            <body>
+              <freejoint/>
+              <geom size=".1" contype="1" conaffinity="3"/>
+              <body><geom size=".1" contype="0" conaffinity="0"/></body>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+    """)
+    self.assertEqual(io._calculate_max_contact_nnz(mjm), expected)
+    # Disallow collisions between the free bodies, leaving only plane contacts.
+    mjm.geom_conaffinity[mjm.geom_contype == 1] = 2
+    with mock.patch.object(io, "_nxn_pairid_contact", side_effect=AssertionError("unexpected all-pairs calculation")):
+      self.assertEqual(io._calculate_max_contact_nnz(mjm), 6)
+
+  @parameterized.parameters(("<exclude body1='a' body2='b'/>", 0), ("<pair geom1='ga' geom2='gb'/>", 10))
+  def test_contact_chain_pair_overrides(self, contact, expected):
+    """Explicit pairs, exclusions and shared ancestors determine row width."""
+    mask = 0 if expected else 1
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/><geom size=".1" contype="0" conaffinity="0"/>
+            <body name="a"><joint type="ball"/><geom name="ga" size=".1" contype="{mask}"/></body>
+            <body name="b"><joint/><geom name="gb" size=".1" contype="{mask}"/></body>
+          </body>
+        </worldbody>
+        <contact>{contact}</contact>
+      </mujoco>
+    """)
+    self.assertEqual(io._calculate_max_contact_nnz(mjm), expected)
+    self.assertEqual(io._calculate_max_contact_nnz(mjm, io._nxn_pairid_contact(mjm)), expected)
+
   def test_max_efc_J_rownnz(self):
     """Bound constraint rows by the widest contact, equality, friction or limit row."""
     mjm = mujoco.MjModel.from_xml_string(
