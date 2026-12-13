@@ -4904,9 +4904,10 @@ def _efc_contact_jac_sparse_flex(
 
 
 @wp.func
-def _group_dof(dof: int, col: int, ndof: int) -> int:
-  """A group column's DOF, -1 past the group's DOFs (gathered loads read zero there)."""
-  return wp.where(col < ndof, dof, -1)
+def _group_dof_or_pad(dof: int, col: int, ndof: int) -> int:
+  """A group column's DOF, or a zero-filled gather outside the group."""
+  # Warp 1.15 only checks the upper bound of tile_load_indexed.
+  return wp.where(col < ndof, dof, 0x7FFFFFFF)
 
 
 @cache_kernel
@@ -4973,7 +4974,7 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
       island0 = group_island0_in[worldid, groupid]
       nisland = group_nisland_in[worldid, groupid]
       dofs = wp.tile_map(
-        _group_dof,
+        _group_dof_or_pad,
         wp.tile_load(map_idof2dof_in[worldid], shape=TILE_SIZE, offset=group_idofadr_in[worldid, groupid], bounds_check=True),
         wp.tile_arange(TILE_SIZE, dtype=int),
         wp.tile_full(TILE_SIZE, group_nv_in[worldid, groupid], dtype=int),
