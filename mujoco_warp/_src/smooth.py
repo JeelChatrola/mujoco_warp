@@ -6249,6 +6249,55 @@ def _spatial_tendon_wrapnum(
 
 
 @wp.kernel
+def _spatial_tendon_site_layout(
+  # Model:
+  tendon_adr: wp.array[int],
+  tendon_num: wp.array[int],
+  # Data out:
+  ten_wrapadr_out: wp.array2d[int],
+  ten_wrapnum_out: wp.array2d[int],
+):
+  worldid, tenid = wp.tid()
+  ten_wrapadr_out[worldid, tenid] = tendon_adr[tenid]
+  ten_wrapnum_out[worldid, tenid] = tendon_num[tenid]
+
+
+@wp.kernel
+def _spatial_tendon_offsets(
+  # In:
+  offsets_in: wp.array2d[int],
+  # Data out:
+  ten_wrapadr_out: wp.array2d[int],
+):
+  worldid, tenid = wp.tid()
+  ten_wrapadr_out[worldid, tenid] = offsets_in[worldid, tenid] - offsets_in[worldid, 0]
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _spatial_tendon_wrapadr_tiled(
+  # Model:
+  ntendon: int,
+  # Data in:
+  ten_wrapnum_in: wp.array2d[int],
+  # Data out:
+  ten_wrapadr_out: wp.array2d[int],
+):
+  worldid, lane = wp.tid()
+  lanes = wp.block_dim()
+  total = int(0)
+  for first in range(0, ntendon, lanes):
+    tenid = first + lane
+    count = int(0)
+    if tenid < ntendon:
+      count = ten_wrapnum_in[worldid, tenid]
+    prefix = wp.tile_scan_inclusive(wp.tile(count))
+    offset = total + wp.untile(prefix) - count
+    total += prefix[lanes - 1]
+    if tenid < ntendon:
+      ten_wrapadr_out[worldid, tenid] = offset
+
+
+@wp.kernel
 def _spatial_tendon_wrapadr(
   # Model:
   ntendon: int,
@@ -6550,14 +6599,40 @@ def tendon(m: Model, d: Data):
     )
 
   if spatial_site or spatial_geom:
-    # wrap path: count points per (world, tendon), scan per world, then write per (world, tendon)
-    wp.launch(
-      _spatial_tendon_wrapnum,
-      dim=(d.nworld, m.ntendon),
-      inputs=[m.tendon_type, m.tendon_adr, m.tendon_num, m.wrap_type, m.tendon_geom_wrapadr, wrap_geom_xpos],
-      outputs=[d.ten_wrapnum],
-    )
-    wp.launch(_spatial_tendon_wrapadr, dim=d.nworld, inputs=[m.ntendon, d.ten_wrapnum], outputs=[d.ten_wrapadr])
+    if not spatial_geom and not m.wrap_jnt_adr.size:
+      # Each site and pulley contributes one point. Without fixed tendons
+      # or geoms the packed path has exactly the model's wrap layout.
+      wp.launch(
+        _spatial_tendon_site_layout,
+        dim=(d.nworld, m.ntendon),
+        inputs=[m.tendon_adr, m.tendon_num],
+        outputs=[d.ten_wrapadr, d.ten_wrapnum],
+      )
+    else:
+      wp.launch(
+        _spatial_tendon_wrapnum,
+        dim=(d.nworld, m.ntendon),
+        inputs=[m.tendon_type, m.tendon_adr, m.tendon_num, m.wrap_type, m.tendon_geom_wrapadr, wrap_geom_xpos],
+        outputs=[d.ten_wrapnum],
+      )
+      if m.ntendon < 32 or not d.ten_wrapnum.device.is_cuda:
+        wp.launch(_spatial_tendon_wrapadr, dim=d.nworld, inputs=[m.ntendon, d.ten_wrapnum], outputs=[d.ten_wrapadr])
+      elif m.ntendon >= 4096 and d.ten_wrapnum.size <= 1 << 20 and 2 * m.nwrap * d.nworld < 1 << 31:
+        # Distribute very long rows over multiple blocks. Bound scratch at 4 MiB
+        # and keep the worst-case flattened prefix within signed int32.
+        offsets = wp.empty_like(d.ten_wrapnum)
+        wp.utils.array_scan(d.ten_wrapnum.reshape(-1), offsets.reshape(-1), False)
+        wp.launch(_spatial_tendon_offsets, dim=(d.nworld, m.ntendon), inputs=[offsets], outputs=[d.ten_wrapadr])
+      else:
+        # Scan each world independently without global scratch.
+        wp.launch_tiled(
+          _spatial_tendon_wrapadr_tiled,
+          dim=d.nworld,
+          inputs=[m.ntendon, d.ten_wrapnum],
+          outputs=[d.ten_wrapadr],
+          block_dim=128 if m.ntendon < 512 else 512,
+        )
+
     wp.launch(
       _spatial_tendon_wrap,
       dim=(d.nworld, m.ntendon),
