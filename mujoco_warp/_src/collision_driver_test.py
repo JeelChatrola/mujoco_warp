@@ -1290,6 +1290,41 @@ class CollisionTest(parameterized.TestCase):
       self.assertEqual(ref.contact.dist[0] < 0, w == 0)
       np.testing.assert_allclose(distances[worldids == w], ref.contact.dist, atol=1e-5)
 
+  @parameterized.parameters(
+    (0.29992, 0.0, 0.0),  # GJK has a small residual despite overlap
+    (0.0, -0.1499988, 0.0),  # a segment with the origin just inside a face
+    (0.30008, 0.0, 0.0),  # separated but within the contact gap
+    (0.001, 0.003, 0.003),  # a new support lies in the plane of an existing face
+  )
+  def test_mesh_box_penetration(self, x, y, z):
+    """Nearly coplanar supports should preserve the contacts of overlapping mesh boxes."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <option cone="elliptic"/>
+          <asset>
+            <mesh name="box" vertex="
+              -.15 -.075 -.05  -.15 -.075 .05  -.15 .075 -.05  -.15 .075 .05
+               .15 -.075 -.05   .15 -.075 .05   .15 .075 -.05   .15 .075 .05"/>
+          </asset>
+          <worldbody>
+            <body><freejoint/><geom type="mesh" mesh="box" gap=".002"/></body>
+            <body pos="{x} {y} {z}"><freejoint/><geom type="mesh" mesh="box" gap=".002"/></body>
+          </worldbody>
+        </mujoco>
+      """,
+    )
+    mujoco.mj_forward(mjm, mjd)
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    mjw.fwd_position(m, d)
+
+    ncon = int(d.nacon.numpy()[0])
+    self.assertGreater(mjd.ncon, 0)
+    # GJK reports one witness for a gap. EPA should recover the full manifold for an overlap.
+    self.assertEqual(ncon, mjd.ncon if mjd.contact.dist[0] < 0 else 1)
+    np.testing.assert_allclose(d.contact.dist.numpy()[:ncon], mjd.contact.dist[0], atol=1e-6)
+
   def test_mesh_mesh_common_translation(self):
     """Test collision against translation."""
     vertices = np.array(
