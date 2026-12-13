@@ -2984,6 +2984,11 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
       wp.atomic_or(overflow_out, worldid, OverflowType.CONTACT_MATCH)
       return
 
+    # Count every match and report overflow against the configured limit, even
+    # when an unreduced sensor only needs to store its first few contacts.
+    if contactmatchid >= sensor_contact_matchid_out.shape[2]:
+      return
+
     # Keep direction attached to the ID through sorting without a second payload.
     # Complement encodes a negative direction even for contact zero (~0 == -1).
     sensor_contact_matchid_out[worldid, contactsensorid, contactmatchid] = ~contactid if dir < 0.0 else contactid
@@ -3321,15 +3326,19 @@ def _eval_sensor_contact(
     return
 
   ncontact = sensor_contact_adr.size
-  maxmatch = m.opt.contact_sensor_maxmatch
+  maxmatch = int(m.opt.contact_sensor_maxmatch)
+  # Sorting and net force consume the complete match list. Unreduced output only
+  # reads the first num entries, while FOUND uses the full count in nmatch.
+  nstored = maxmatch if m.sensor_contact_sorted or m.sensor_contact_netforce else min(maxmatch, m.sensor_contact_maxslot)
   sensor_contact_nmatch = wp.empty((d.nworld, ncontact), dtype=int)
-  sensor_contact_matchid = wp.empty((d.nworld, ncontact, maxmatch), dtype=int)
-  sensor_contact_criteria = wp.empty((d.nworld, ncontact, maxmatch), dtype=float)
+  sensor_contact_matchid = wp.empty((d.nworld, ncontact, nstored), dtype=int)
+  sensor_contact_criteria = wp.empty((d.nworld, ncontact, maxmatch if m.sensor_contact_sorted else 0), dtype=float)
 
   def _run_contact():
     sensor_contact_nmatch.zero_()
-    sensor_contact_matchid.fill_(-1)
-    sensor_contact_criteria.fill_(1.0e32)
+    if m.sensor_contact_sorted:
+      sensor_contact_matchid.fill_(-1)
+      sensor_contact_criteria.fill_(1.0e32)
     wp.launch(
       _contact_match_builder(int(m.opt.warn_overflow), bool(m.opt.deterministic & DeterminismType.ATOMICS)),
       dim=(ncontact, d.naconmax),
@@ -3364,19 +3373,20 @@ def _eval_sensor_contact(
       ],
       outputs=[d.overflow, sensor_contact_nmatch, sensor_contact_matchid, sensor_contact_criteria],
     )
-    wp.launch_tiled(
-      _contact_sort(maxmatch),
-      dim=(d.nworld, ncontact),
-      inputs=[
-        m.sensor_intprm,
-        sensor_contact_adr,
-        sensor_contact_nmatch,
-        sensor_contact_matchid,
-        sensor_contact_criteria,
-      ],
-      outputs=[sensor_contact_matchid],
-      block_dim=m.block_dim.contact_sort,
-    )
+    if m.sensor_contact_sorted:
+      wp.launch_tiled(
+        _contact_sort(maxmatch),
+        dim=(d.nworld, ncontact),
+        inputs=[
+          m.sensor_intprm,
+          sensor_contact_adr,
+          sensor_contact_nmatch,
+          sensor_contact_matchid,
+          sensor_contact_criteria,
+        ],
+        outputs=[sensor_contact_matchid],
+        block_dim=m.block_dim.contact_sort,
+      )
     wp.launch(
       _sensor_contact,
       dim=(d.nworld, ncontact),

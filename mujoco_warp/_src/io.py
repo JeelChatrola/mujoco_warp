@@ -1763,6 +1763,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.sensor_tendonactfrc_adr = np.nonzero(mjm.sensor_type == mujoco.mjtSensor.mjSENS_TENDONACTFRC)[0]
   subtreevel_sensors = (mujoco.mjtSensor.mjSENS_SUBTREELINVEL, mujoco.mjtSensor.mjSENS_SUBTREEANGMOM)
   m.sensor_subtree_vel = bool(np.isin(mjm.sensor_type, subtreevel_sensors).any())
+  # Only distance and force reductions sort. Unreduced sensors consume at most num slots.
+  reduction = mjm.sensor_intprm[is_contact, 1]
+  m.sensor_contact_sorted = bool(np.any((reduction == 1) | (reduction == 2)))
+  m.sensor_contact_netforce = bool(np.any(reduction == 3))
+  m.sensor_contact_maxslot = int(mjm.sensor_intprm[is_contact, 2].max(initial=0))
   m.sensor_contact_pos_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_POS))[0]
   m.sensor_contact_vel_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL))[0]
   m.sensor_contact_acc_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC))[0]

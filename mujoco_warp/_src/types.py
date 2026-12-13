@@ -1937,6 +1937,9 @@ class Model:
     sensor_e_kinetic: evaluate energy_vel
     sensor_tendonactfrc_adr: address for tendonactfrc sensor
     sensor_subtree_vel: evaluate subtree_vel
+    sensor_contact_sorted: any contact sensors reduce by minimum distance or maximum force
+    sensor_contact_netforce: any contact sensors accumulate the net force
+    sensor_contact_maxslot: maximum number of output slots requested by a contact sensor
     sensor_contact_pos_adr: addresses for position contact sensors (nsensor_contact_pos,)
     sensor_contact_vel_adr: addresses for velocity contact sensors (nsensor_contact_vel,)
     sensor_contact_acc_adr: addresses for acceleration contact sensors (nsensor_contact_acc,)
@@ -2588,6 +2591,9 @@ class Model:
   sensor_e_kinetic: bool
   sensor_tendonactfrc_adr: array("nsensor_tendonactfrc", int)
   sensor_subtree_vel: bool
+  sensor_contact_sorted: bool
+  sensor_contact_netforce: bool
+  sensor_contact_maxslot: int
   sensor_contact_pos_adr: array("nsensor_contact_pos", int)
   sensor_contact_vel_adr: array("nsensor_contact_vel", int)
   sensor_contact_acc_adr: array("nsensor_contact_acc", int)
