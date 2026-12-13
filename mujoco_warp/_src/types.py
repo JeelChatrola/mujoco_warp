@@ -1930,6 +1930,7 @@ class Model:
     rangefinder_sensor_adr: map sensor id to starting rangefinder ray id (nsensor,)
     sensor_collision_start_adr: address for sensor's first
                                 item in collision
+    sensor_pairs: unique geom pairs requested by collision sensors (nsensor_pairs, 2)
     collision_sensor_adr: map sensor id to collision id      (nsensor,)
     sensor_touch_adr: addresses for touch sensors
     sensor_limitfrc_adr: address for limit force sensors
@@ -2583,6 +2584,7 @@ class Model:
   sensor_rangefinder_adr: array("nrangefinder", int)
   rangefinder_sensor_adr: array("nsensor", int)
   sensor_collision_start_adr: array("nsensor_collision_start_adr", int)
+  sensor_pairs: array("nsensor_pairs", wp.vec2i)
   collision_sensor_adr: array("nsensor", int)
   sensor_touch_adr: array("nsensor_touch", int)
   sensor_limitfrc_adr: array("nsensor_limitfrc", int)

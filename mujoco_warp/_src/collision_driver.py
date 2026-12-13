@@ -677,6 +677,7 @@ def _sap_broadphase(
   check_woke: bool = False,
   enable_speculative: bool = False,
   check_sensor_collision: bool = False,
+  has_sensor_pairs: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -694,6 +695,7 @@ def _sap_broadphase(
     nxn_pairid_dense: wp.array[wp.vec2i],
     nxn_pairid_adr: wp.array[int],
     nxn_contact_mask: wp.array[wp.uint8],
+    sensor_pairs: wp.array[wp.vec2i],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -722,23 +724,36 @@ def _sap_broadphase(
         return
 
     nworldgeom = nworld_in * ngeom
-    nworkpackages = cumulative_sum_in[nworldgeom - 1]
+    noverlap = cumulative_sum_in[nworldgeom - 1]
+    nworkpackages = noverlap
+    if wp.static(has_sensor_pairs):
+      # A probe can be in range even when the projected intervals are disjoint.
+      # Visit it once in a separate range, including when it is also a contact.
+      nworkpackages = noverlap + nworld_in * sensor_pairs.shape[0]
 
     while worldgeomid < nworkpackages:
-      # binary search to find current and next geom pair indices
-      i = sap_binary_search(cumulative_sum_in, worldgeomid, 0, nworldgeom)
-      j = i + worldgeomid + 1
+      probe = wp.static(has_sensor_pairs) and worldgeomid >= noverlap
+      if probe:
+        probeid = worldgeomid - noverlap
+        worldid = probeid // sensor_pairs.shape[0]
+        pair = sensor_pairs[probeid % sensor_pairs.shape[0]]
+        geom1 = pair[0]
+        geom2 = pair[1]
+      else:
+        # binary search to find current and next geom pair indices
+        i = sap_binary_search(cumulative_sum_in, worldgeomid, 0, nworldgeom)
+        j = i + worldgeomid + 1
 
-      if i > 0:
-        j -= cumulative_sum_in[i - 1]
+        if i > 0:
+          j -= cumulative_sum_in[i - 1]
 
-      worldid = i // ngeom
-      i = i % ngeom
-      j = j % ngeom
+        worldid = i // ngeom
+        i = i % ngeom
+        j = j % ngeom
 
-      # get geom indices and swap if necessary
-      geom1 = sort_index_in[worldid, i]
-      geom2 = sort_index_in[worldid, j]
+        # get geom indices and swap if necessary
+        geom1 = sort_index_in[worldid, i]
+        geom2 = sort_index_in[worldid, j]
 
       worldgeomid += nsweep_in
       if wp.static(enable_sleep and incremental):
@@ -758,6 +773,9 @@ def _sap_broadphase(
       else:
         idx = upper_tri_index(ngeom, geom1, geom2)
       pairid = lookup_pairid(nxn_pairid_dense, nxn_pairid_adr, nxn_contact_mask, idx)
+      if wp.static(has_sensor_pairs):
+        if not probe and pairid[1] >= 0:
+          continue
       if wp.static(check_sensor_collision):
         if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
           pairid = wp.vec2i(pairid[0], -1)
@@ -1002,6 +1020,7 @@ def sap_broadphase(
       check_woke,
       enable_speculative,
       ctx.sensor_collision_due.size > 0,
+      m.sensor_pairs.size > 0,
     ),
     dim=nsweep,
     inputs=[
@@ -1018,6 +1037,7 @@ def sap_broadphase(
       m.nxn_pairid_dense,
       m.nxn_pairid_adr,
       m.nxn_contact_mask,
+      m.sensor_pairs,
       d.geom_xpos,
       d.geom_xquat,
       d.body_awake,
