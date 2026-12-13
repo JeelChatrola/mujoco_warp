@@ -554,6 +554,32 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.mesh_hulledge_vert.numpy(), mjm.mesh_hulledge_vert)
     np.testing.assert_array_equal(m.mesh_hulledge_id.numpy(), mjm.mesh_hulledge_id)
 
+  def test_sparse_mass_gathers(self):
+    """Compact free joints omit structural zeros and sibling joints have no coupling."""
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <body><freejoint/><geom size=".1"/></body>
+          <body>
+            <joint/><geom size=".1"/>
+            <body><joint/><geom size=".1"/></body>
+            <body><joint/><geom size=".1"/></body>
+          </body>
+        </worldbody>
+      </mujoco>
+    """)
+    m = put_model(mjm)
+    full = np.full((mjm.nv, mjm.nv), -1)
+    for row in range(mjm.nv):
+      for adr in range(mjm.M_rowadr[row], mjm.M_rowadr[row] + mjm.M_rownnz[row]):
+        col = mjm.M_colind[adr]
+        full[row, col] = full[col, row] = adr
+    rows, cols = np.nonzero(full >= 0)
+    entries = m.M_mulm_entry.numpy()
+    np.testing.assert_array_equal(entries >> 32, full[rows, cols])
+    np.testing.assert_array_equal(entries & 0xFFFFFFFF, cols)
+    np.testing.assert_array_equal(m.M_mulm_rowadr.numpy(), np.r_[0, np.bincount(rows).cumsum()])
+
   def test_M_tile_pattern(self):
     """Two 24-DOF chains: tile 1 holds DOFs of both, tile 2 only couples to the second chain."""
     links = "".join('<body><joint axis="0 1 0"/><geom size=".1"/>' for _ in range(24)) + "</body>" * 24
