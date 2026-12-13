@@ -2135,6 +2135,45 @@ class CollisionTest(parameterized.TestCase):
       j = int(np.nonzero(match)[0][0])
       np.testing.assert_allclose(includemargin[j], mjd.contact.includemargin[i], atol=1e-6)
 
+  @parameterized.parameters(1, 2)
+  def test_sweep_defers_nxn(self, nworld):
+    """A sweep does not need three pair lists. Switching back to NxN recovers all three."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="CG" jacobian="sparse"/>
+        <worldbody>
+          <replicate count="720" offset=".03 0 0">
+            <body><freejoint/><geom size=".01"/></body>
+          </replicate>
+          <body><freejoint/><geom size=".01" contype="0" conaffinity="0"/></body>
+          <body pos=".009 0 0"><freejoint/><geom size=".01"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=32,
+    )
+    self.assertEqual(m.opt.broadphase, BroadphaseType.SAP_TILE)
+    for mode in (BroadphaseType.SAP_TILE, BroadphaseType.SAP_SEGMENTED, BroadphaseType.NXN):
+      m.opt.broadphase = mode
+      mjw.collision(m, d)
+      self.assertEqual(int(d.nacon.numpy()[0]), nworld)
+      np.testing.assert_array_equal(np.sort(d.contact.geom.numpy()[:nworld], axis=1), np.tile([0, 721], (nworld, 1)))
+      if mode != BroadphaseType.NXN:
+        self.assertNotIn("_nxn_tables", vars(m))
+        self.assertEqual(m.nxn_geom_list.size, 0)
+        self.assertEqual(m.nxn_pairid_list.size, 0)
+        self.assertEqual(m.nxn_body_list.size, 0)
+
+    pairs = np.column_stack(np.triu_indices(mjm.ngeom, 1))
+    pairs = pairs[(pairs != 720).all(axis=1)]
+    np.testing.assert_array_equal(m.nxn_geom_pair_filtered.numpy(), pairs)
+    np.testing.assert_array_equal(m.nxn_pairid_filtered.numpy(), -1)
+    np.testing.assert_array_equal(m.nxn_geom_pair_body.numpy(), mjm.geom_bodyid[pairs])
+    self.assertIs(m.nxn_geom_pair_filtered, m.nxn_geom_pair_filtered)
+
   @parameterized.product(broadphase=list(BroadphaseType), nworld=(1, 2))
   def test_packed_pair_ids(self, broadphase, nworld):
     """Decode bits across row and byte boundaries for all broad phases."""

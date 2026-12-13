@@ -1066,9 +1066,9 @@ def _nxn_broadphase(
     geom_gap: wp.array2d[float],
     pair_margin: wp.array2d[float],
     pair_gap: wp.array2d[float],
-    nxn_geom_pair_filtered: wp.array[wp.vec2i],
-    nxn_pairid_filtered: wp.array[wp.vec2i],
-    nxn_geom_pair_body: wp.array[wp.vec2i],
+    nxn_geom_list: wp.array[wp.vec2i],
+    nxn_pairid_list: wp.array[wp.vec2i],
+    nxn_body_list: wp.array[wp.vec2i],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -1093,7 +1093,7 @@ def _nxn_broadphase(
         return
 
     if wp.static(enable_sleep):
-      bodies = nxn_geom_pair_body[elementid]
+      bodies = nxn_body_list[elementid]
       if wp.static(_skip_sleep_pair_body(incremental))(
         body_awake_in,
         body_awake_prev_in,
@@ -1103,14 +1103,14 @@ def _nxn_broadphase(
       ):
         return
 
-    pairid = nxn_pairid_filtered[elementid]
+    pairid = nxn_pairid_list[elementid]
     if wp.static(check_sensor_collision):
       if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
         if pairid[0] < -1:
           return
         pairid = wp.vec2i(pairid[0], -1)
 
-    geom = nxn_geom_pair_filtered[elementid]
+    geom = nxn_geom_list[elementid]
     geom1 = geom[0]
     geom2 = geom[1]
 
@@ -1194,8 +1194,8 @@ def _nxn_broadphase_awake(
     geom_gap: wp.array2d[float],
     pair_margin: wp.array2d[float],
     pair_gap: wp.array2d[float],
-    nxn_geom_pair_filtered: wp.array[wp.vec2i],
-    nxn_pairid_filtered: wp.array[wp.vec2i],
+    nxn_geom_list: wp.array[wp.vec2i],
+    nxn_pairid_list: wp.array[wp.vec2i],
     nxn_treepair_adr: wp.array[int],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
@@ -1235,13 +1235,13 @@ def _nxn_broadphase_awake(
           hi = mid - 1
       tp = nxn_awake_tp_id_in[worldid, lo]
       elementid = nxn_treepair_adr[tp] + (idx - nxn_awake_tp_prefix_in[worldid, lo])
-      pairid = nxn_pairid_filtered[elementid]
+      pairid = nxn_pairid_list[elementid]
       if wp.static(check_sensor_collision):
         if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
           if pairid[0] < -1:
             continue
           pairid = wp.vec2i(pairid[0], -1)
-      geom = nxn_geom_pair_filtered[elementid]
+      geom = nxn_geom_list[elementid]
       geom1 = geom[0]
       geom2 = geom[1]
       type1 = geom_type[geom1]
