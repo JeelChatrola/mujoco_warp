@@ -578,6 +578,9 @@ class IOTest(parameterized.TestCase):
     )
     m = mjwarp.put_model(mjm)
     block = m.qLD_block_adr.numpy()
+    self.assertNotIn("_qLD_update_tables", vars(m))
+    self.assertNotIn("qLD_fused_pairs", vars(m))
+    self.assertEqual(m.qLD_fused_rows.size, np.count_nonzero(block == types.Q_LD_BLOCK_SPARSE))
     self.assertTrue(np.any(block == types.Q_LD_BLOCK_COMPACT))
     self.assertTrue(np.any(block == types.Q_LD_BLOCK_SPARSE))
     levels = {}
@@ -601,6 +604,8 @@ class IOTest(parameterized.TestCase):
           levels.setdefault(mjm.M_rownnz[i], []).append((i, k, adr))
           i = mjm.dof_parentid[i]
           adr -= 1
+    row_ids = [row for row, col in pairs if col == 0]
+    np.testing.assert_array_equal(m.qLD_fused_rows.numpy(), np.column_stack((row_ids, mjm.M_rowadr[row_ids])))
     np.testing.assert_array_equal(m.qLD_fused_level_adr.numpy(), level_adr)
     np.testing.assert_array_equal(m.qLD_fused_pair_adr.numpy(), pair_adr)
     np.testing.assert_array_equal(m.qLD_fused_pairs.numpy(), pairs)

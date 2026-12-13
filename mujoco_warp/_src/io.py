@@ -1839,52 +1839,32 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     if mjm.dof_parentid[i] >= 0:
       m.dof_subtreenum[mjm.dof_parentid[i]] += m.dof_subtreenum[i]
   sparse_blocks = [(start, size) for start, size in _m_blocks(mjm) if _lay["dof_adr"][start] == types.Q_LD_BLOCK_SPARSE]
-  # Rows at a depth share their width and remain in DOF order. Expand the
-  # CSR row and local column indices without constructing one Python tuple per entry.
-  level_adr, pair_adr, row_order = [0], [], []
+  # Entries in one level all have width depth+1. Store one row ID per DOF
+  # and reconstruct the within-row index in the factorization kernel.
+  level_adr, row_adr, row_order = [0], [], []
   offset = 0
   for start, size in sparse_blocks:
     depth = mjm.M_rownnz[start : start + size] - 1
     row_order.append(np.argsort(depth, kind="stable").astype(np.int32) + start)
-    counts = np.bincount(depth)
-    pair_adr.append(offset)
-    pair_adr.extend((offset + np.cumsum(counts * np.arange(1, counts.size + 1))).tolist())
-    offset = pair_adr[-1]
-    level_adr.append(len(pair_adr))
-  pairs = np.empty((offset, 2), dtype=np.int32)
-  if offset:
-    rows = np.concatenate(row_order)
-    widths = mjm.M_rownnz[rows]
-    pairs[:, 0] = np.repeat(rows, widths)
-    pairs[:, 1] = np.arange(offset, dtype=np.int32)
-    pairs[:, 1] -= np.repeat(np.cumsum(widths, dtype=np.int32) - widths, widths)
+    row_adr.append(offset)
+    row_adr.extend((offset + np.cumsum(np.bincount(depth))).tolist())
+    offset += size
+    level_adr.append(len(row_adr))
   m.qLD_fused_level_adr = level_adr
-  m.qLD_fused_pair_adr = pair_adr
-  m.qLD_fused_pairs = pairs
+  m.qLD_fused_row_adr = row_adr
+  rows = np.concatenate(row_order) if row_order else np.empty(0, dtype=np.int32)
+  m.qLD_fused_rows = np.column_stack((rows, mjm.M_rowadr[rows]))
   # Match block width to the average number of factor entries per dependency level.
-  nlevel = max(1, len(pair_adr) - len(sparse_blocks))
-  mean_width = max(1, (len(pairs) + nlevel - 1) // nlevel)
+  nlevel = max(1, len(row_adr) - len(sparse_blocks))
+  nnz = int(mjm.M_rownnz[rows].sum())
+  mean_width = max(1, (nnz + nlevel - 1) // nlevel)
   m.block_dim.factor_LD_sparse_fused = max(64, min(512, 1 << (mean_width - 1).bit_length()))
 
-  # One update for each off-diagonal entry of a sparse block. The column
-  # identifies the ancestor. A stable depth sort preserves the old parent
-  # walk's increasing descendant order within each level.
-  m.M_hinit_i = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.M_rownnz)
-  addr = np.empty(0, dtype=np.int32)
-  if sparse_blocks:
-    sparse = _lay["dof_adr"] == types.Q_LD_BLOCK_SPARSE
-    addr = np.flatnonzero(sparse[m.M_hinit_i] & (m.M_hinit_i != mjm.M_colind)).astype(np.int32)
-  if addr.size:
-    level = mjm.M_rownnz[mjm.M_colind[addr]] - 1
-    addr = addr[np.argsort(level, kind="stable")]
-    counts = np.bincount(level)
-    level_offsets = np.cumsum(np.r_[0, counts[counts > 0]], dtype=np.int32)
-    m.qLD_all_updates = np.column_stack((mjm.M_colind[addr], m.M_hinit_i[addr], addr))
-  else:
-    m.qLD_all_updates = np.zeros((1, 3), dtype=np.int32)
-    level_offsets = np.array([0], dtype=np.int32)
-  m.qLD_level_offsets = level_offsets
+  # A scatter visits at most one entry per descendant on each level.
+  max_rows = max((size for _, size in sparse_blocks), default=0)
+  m.block_dim.solve_LD_sparse_fused = 128 if max_rows < 128 else 256 if max_rows < 384 else 512
 
+  m.M_hinit_i = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.M_rownnz)
   # Only small Hessian initialization kernels need a dense address table.
   nlookup = mjm.nv if mjm.nv <= types.CHOLESKY_LARGE_DIM else 0
   m.M_dense_adr = np.full((nlookup, nlookup), -1, dtype=np.int32)
@@ -2389,10 +2369,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nsensor_contact_acc": len(m.sensor_contact_acc_adr),
       "nsensor_collision_start_adr": len(m.sensor_collision_start_adr),
       "nqLD_fused_level_adr": len(m.qLD_fused_level_adr),
-      "nqLD_fused_pair_adr": len(m.qLD_fused_pair_adr),
-      "nqLD_fused_pairs": len(m.qLD_fused_pairs),
-      "nqLD_all_updates": len(m.qLD_all_updates),
-      "nqLD_level_offsets": len(m.qLD_level_offsets),
+      "nqLD_fused_row_adr": len(m.qLD_fused_row_adr),
+      "nqLD_fused_rows": len(m.qLD_fused_rows),
       "nv_tile": m.M_tile_colmask.shape[0],
       "nv_tile_word": m.M_tile_colmask.shape[1],
       "nqD_fullm": len(m.qD_fullm_i),
@@ -2411,11 +2389,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     if warp_util.is_array_spec(f.type):
       batch_size = batch_sizes.get(f.name, 1)
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
-
-  # The level-wise and fused solvers share a single device allocation.
-  m.qLD_updates = tuple(
-    m.qLD_all_updates[int(lo) : int(hi)] for lo, hi in zip(level_offsets[:-1], level_offsets[1:], strict=True)
-  )
 
   warp_util.mark_batched(m)
   return m

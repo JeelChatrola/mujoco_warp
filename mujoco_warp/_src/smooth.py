@@ -26,7 +26,6 @@ from mujoco_warp._src.island import is_repeated_fixed_support_efc
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import Q_LD_BLOCK_COMPACT
-from mujoco_warp._src.types import Q_LD_BLOCK_SPARSE
 from mujoco_warp._src.types import ROD_HINGE_SIZE
 from mujoco_warp._src.types import CamLightType
 from mujoco_warp._src.types import ConeType
@@ -1934,10 +1933,12 @@ def _factor_LD_sparse_fused(enable_sleep: bool = False):
     dof_treeid: wp.array[int],
     M_rownnz: wp.array[int],
     M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
     dof_subtreenum: wp.array[int],
     qLD_fused_level_adr: wp.array[int],
-    qLD_fused_pair_adr: wp.array[int],
-    qLD_fused_pairs: wp.array[wp.vec2i],
+    qLD_fused_row_adr: wp.array[int],
+    qLD_fused_rows: wp.array[wp.vec2i],
+    M_hinit_i: wp.array[int],
     # Data in:
     M_in: wp.array2d[float],
     tree_awake_in: wp.array2d[int],
@@ -1949,8 +1950,9 @@ def _factor_LD_sparse_fused(enable_sleep: bool = False):
     BLOCK_DIM = wp.block_dim()
     level_beg = qLD_fused_level_adr[blockid]
     level_end = qLD_fused_level_adr[blockid + 1] - 1
+    first = qLD_fused_row_adr[level_beg]
+    root = qLD_fused_rows[first][0]
     if wp.static(enable_sleep):
-      root = qLD_fused_pairs[qLD_fused_pair_adr[level_beg]][0]
       if _tree_asleep(tree_awake_in, worldid, dof_treeid[root]):
         return
     matrix = M_in[worldid]
@@ -1960,14 +1962,16 @@ def _factor_LD_sparse_fused(enable_sleep: bool = False):
     # Keep R = D*L until normalization: R[i,j] = M[i,j] - sum_k R[k,i]*Dinv[k]*R[k,j].
     for adr in range(level_end - 1, level_beg - 1, -1):
       level = adr - level_beg
-      pair_beg = qLD_fused_pair_adr[adr]
-      npair = qLD_fused_pair_adr[adr + 1] - pair_beg
+      row_beg = qLD_fused_row_adr[adr]
+      nrow = qLD_fused_row_adr[adr + 1] - row_beg
+      npair = nrow * (level + 1)
       if npair <= 6:
         # Narrow levels need cooperation across the long descendant gathers.
         for p in range(npair):
-          pair = qLD_fused_pairs[pair_beg + p]
-          row, entry = pair[0], pair[1]
-          rowadr = M_rowadr[row]
+          local = 0 if nrow == 1 else int(wp.uint32(p) // wp.uint32(level + 1))
+          row_info = qLD_fused_rows[row_beg + local]
+          row, rowadr = row_info[0], row_info[1]
+          entry = p - local * (level + 1)
           end = row + dof_subtreenum[row]
           partial = float(0.0)
           for k in range(row + 1 + tid, end, BLOCK_DIM):
@@ -1981,37 +1985,43 @@ def _factor_LD_sparse_fused(enable_sleep: bool = False):
               diagonal[row] = 1.0 / value
       else:
         for p in range(tid, npair, BLOCK_DIM):
-          pair = qLD_fused_pairs[pair_beg + p]
-          row, entry = pair[0], pair[1]
-          rowadr = M_rowadr[row]
+          local = 0 if nrow == 1 else int(wp.uint32(p) // wp.uint32(level + 1))
+          row_info = qLD_fused_rows[row_beg + local]
+          row, rowadr = row_info[0], row_info[1]
+          entry = p - local * (level + 1)
           value = matrix[rowadr + entry]
           end = row + dof_subtreenum[row]
-          if row + 1 < end:
-            kadr = M_rowadr[row + 1]
-            ki = factor[kadr + level]
-            inv_diag = diagonal[row + 1]
-            kj = factor[kadr + entry]
-            # Issue the next loads before extending the dependent sum.
-            for k in range(row + 2, end):
-              kadr = M_rowadr[k]
-              next_ki = factor[kadr + level]
-              next_inv_diag = diagonal[k]
-              next_kj = factor[kadr + entry]
-              value -= ki * inv_diag * kj
-              ki, inv_diag, kj = next_ki, next_inv_diag, next_kj
-            value -= ki * inv_diag * kj
+          # Load independent descendant entries in groups of four. Keep
+          # the sequential subtraction order, including the scalar tail.
+          n = row + 1
+          while n <= end - 4:
+            a0 = M_rowadr[n]
+            l0, d0, r0 = factor[a0 + level], diagonal[n], factor[a0 + entry]
+            a1 = M_rowadr[n + 1]
+            l1, d1, r1 = factor[a1 + level], diagonal[n + 1], factor[a1 + entry]
+            a2 = M_rowadr[n + 2]
+            l2, d2, r2 = factor[a2 + level], diagonal[n + 2], factor[a2 + entry]
+            a3 = M_rowadr[n + 3]
+            l3, d3, r3 = factor[a3 + level], diagonal[n + 3], factor[a3 + entry]
+            value -= l0 * d0 * r0
+            value -= l1 * d1 * r1
+            value -= l2 * d2 * r2
+            value -= l3 * d3 * r3
+            n += 4
+          for k in range(n, end):
+            kadr = M_rowadr[k]
+            value -= factor[kadr + level] * diagonal[k] * factor[kadr + entry]
           factor[rowadr + entry] = value
           if entry == level:
             diagonal[row] = 1.0 / value
       _syncthreads()
 
     # Gathers read D[k] * L[k,j]; normalize only after all levels finish.
-    for p in range(qLD_fused_pair_adr[level_beg] + tid, qLD_fused_pair_adr[level_end], BLOCK_DIM):
-      pair = qLD_fused_pairs[p]
-      row, entry = pair[0], pair[1]
-      if entry < M_rownnz[row] - 1:
-        adr = M_rowadr[row] + entry
-        factor[adr] = factor[adr] * diagonal[row]
+    last = root + (qLD_fused_row_adr[level_end] - first) - 1
+    for pos in range(M_rowadr[root] + tid, M_rowadr[last] + M_rownnz[last], BLOCK_DIM):
+      row = M_hinit_i[pos]
+      if row != M_colind[pos]:
+        factor[pos] = factor[pos] * diagonal[row]
 
   return kernel
 
@@ -2027,10 +2037,12 @@ def _factor_i_sparse(m: Model, d: Data, M: wp.array2d[float], L: wp.array2d[floa
       m.dof_treeid,
       m.M_rownnz,
       m.M_rowadr,
+      m.M_colind,
       m.dof_subtreenum,
       m.qLD_fused_level_adr,
-      m.qLD_fused_pair_adr,
-      m.qLD_fused_pairs,
+      m.qLD_fused_row_adr,
+      m.qLD_fused_rows,
+      m.M_hinit_i,
       M,
       d.tree_awake,
     ],
@@ -4401,8 +4413,8 @@ def _solve_LD_sparse_gather(enable_sleep: bool = False):
     M_colind: wp.array[int],
     dof_subtreenum: wp.array[int],
     qLD_fused_level_adr: wp.array[int],
-    qLD_fused_pair_adr: wp.array[int],
-    qLD_fused_pairs: wp.array[wp.vec2i],
+    qLD_fused_row_adr: wp.array[int],
+    qLD_fused_rows: wp.array[wp.vec2i],
     # Data in:
     tree_awake_in: wp.array2d[int],
     # In:
@@ -4417,7 +4429,7 @@ def _solve_LD_sparse_gather(enable_sleep: bool = False):
     level_beg = qLD_fused_level_adr[blockid]
     level_end = qLD_fused_level_adr[blockid + 1] - 1
     if wp.static(enable_sleep):
-      root = qLD_fused_pairs[qLD_fused_pair_adr[level_beg]][0]
+      root = qLD_fused_rows[qLD_fused_row_adr[level_beg]][0]
       if _tree_asleep(tree_awake_in, worldid, dof_treeid[root]):
         for row in range(root + tid, root + dof_subtreenum[root], BLOCK_DIM):
           x_out[worldid, row] = 0.0
@@ -4428,10 +4440,10 @@ def _solve_LD_sparse_gather(enable_sleep: bool = False):
     # L' solve. Every descendant's row contains this ancestor at the same depth.
     for adr in range(level_end - 1, level_beg - 1, -1):
       depth = adr - level_beg
-      start = qLD_fused_pair_adr[adr]
-      end = qLD_fused_pair_adr[adr + 1]
-      if end - start == depth + 1:
-        row = qLD_fused_pairs[start][0]
+      start = qLD_fused_row_adr[adr]
+      end = qLD_fused_row_adr[adr + 1]
+      if end - start == 1:
+        row = qLD_fused_rows[start][0]
         partial = float(0.0)
         for k in range(row + 1 + tid, row + dof_subtreenum[row], BLOCK_DIM):
           partial -= L_in[worldid, M_rowadr[k] + depth] * x_out[worldid, k]
@@ -4439,8 +4451,8 @@ def _solve_LD_sparse_gather(enable_sleep: bool = False):
         if tid == 0:
           x_out[worldid, row] = y_in[worldid, row] + total
       else:
-        for p in range(start + tid * (depth + 1), end, BLOCK_DIM * (depth + 1)):
-          row = qLD_fused_pairs[p][0]
+        for p in range(start + tid, end, BLOCK_DIM):
+          row = qLD_fused_rows[p][0]
           value = y_in[worldid, row]
           for k in range(row + 1, row + dof_subtreenum[row]):
             value -= L_in[worldid, M_rowadr[k] + depth] * x_out[worldid, k]
@@ -4450,11 +4462,11 @@ def _solve_LD_sparse_gather(enable_sleep: bool = False):
     # Apply D inverse and solve L. Each row reads only previously solved ancestors.
     for adr in range(level_beg, level_end):
       depth = adr - level_beg
-      start = qLD_fused_pair_adr[adr]
-      end = qLD_fused_pair_adr[adr + 1]
-      if end - start == depth + 1:
-        row = qLD_fused_pairs[start][0]
-        rowadr = M_rowadr[row]
+      start = qLD_fused_row_adr[adr]
+      end = qLD_fused_row_adr[adr + 1]
+      if end - start == 1:
+        row = qLD_fused_rows[start][0]
+        rowadr = qLD_fused_rows[start][1]
         partial = float(0.0)
         for k in range(rowadr + tid, rowadr + depth, BLOCK_DIM):
           partial -= L_in[worldid, k] * x_out[worldid, M_colind[k]]
@@ -4462,10 +4474,10 @@ def _solve_LD_sparse_gather(enable_sleep: bool = False):
         if tid == 0:
           x_out[worldid, row] = x_out[worldid, row] * D_in[worldid, row] + total
       else:
-        for p in range(start + tid * (depth + 1), end, BLOCK_DIM * (depth + 1)):
-          row = qLD_fused_pairs[p][0]
+        for p in range(start + tid, end, BLOCK_DIM):
+          row = qLD_fused_rows[p][0]
           value = x_out[worldid, row] * D_in[worldid, row]
-          rowadr = M_rowadr[row]
+          rowadr = qLD_fused_rows[p][1]
           for k in range(rowadr, rowadr + depth):
             value -= L_in[worldid, k] * x_out[worldid, M_colind[k]]
           x_out[worldid, row] = value
@@ -4475,8 +4487,8 @@ def _solve_LD_sparse_gather(enable_sleep: bool = False):
 
 
 @cache_kernel
-def _solve_LD_sparse_fused(nv: int, nlevels: int, enable_sleep: bool = False):
-  """Fused sparse backsubstitution: UP + diag + DOWN in one kernel."""
+def _solve_LD_sparse_fused(enable_sleep: bool = False):
+  """Solve the sparse trees without materializing one update per off-diagonal entry."""
 
   @wp.func_native(snippet="WP_TILE_SYNC();")
   def _syncthreads():
@@ -4486,72 +4498,65 @@ def _solve_LD_sparse_fused(nv: int, nlevels: int, enable_sleep: bool = False):
   def kernel(
     # Model:
     dof_treeid: wp.array[int],
-    qLD_block_adr: wp.array[int],
+    M_colind: wp.array[int],
+    qLD_fused_level_adr: wp.array[int],
+    qLD_fused_row_adr: wp.array[int],
+    qLD_fused_rows: wp.array[wp.vec2i],
     # Data in:
     tree_awake_in: wp.array2d[int],
     # In:
     L: wp.array2d[float],
     D: wp.array2d[float],
-    all_updates: wp.array[wp.vec3i],
-    level_offsets: wp.array[int],
     y: wp.array2d[float],
     # Out:
     x_out: wp.array2d[float],
   ):
-    worldid, tid = wp.tid()
-    NV = wp.static(nv)
-    NLEVELS = wp.static(nlevels)
+    worldid, blockid, tid = wp.tid()
     BLOCK_DIM = wp.block_dim()
+    level_beg = qLD_fused_level_adr[blockid]
+    level_end = qLD_fused_level_adr[blockid + 1] - 1
+    begin = qLD_fused_row_adr[level_beg]
+    end = qLD_fused_row_adr[level_end]
+    root = qLD_fused_rows[begin][0]
+    stop = root + (end - begin)
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, dof_treeid[root]):
+        for row in range(root + tid, stop, BLOCK_DIM):
+          x_out[worldid, row] = 0.0
+        return
 
-    # Copy y to x_out for sparse-block dofs only.
-    for dofid in range(tid, NV, BLOCK_DIM):
-      if qLD_block_adr[dofid] == Q_LD_BLOCK_SPARSE:
-        if wp.static(enable_sleep):
-          if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
-            x_out[worldid, dofid] = 0.0
-          else:
-            x_out[worldid, dofid] = y[worldid, dofid]
-        else:
-          x_out[worldid, dofid] = y[worldid, dofid]
+    for row in range(root + tid, stop, BLOCK_DIM):
+      x_out[worldid, row] = y[worldid, row]
     _syncthreads()
 
-    # Forward substitution (all_updates only references sparse-block dofs)
-    for level in range(NLEVELS):
-      level_idx = NLEVELS - 1 - level
-      level_offset = level_offsets[level_idx]
-      level_size = level_offsets[level_idx + 1] - level_offset
-
-      for u in range(tid, level_size, BLOCK_DIM):
-        update = all_updates[level_offset + u]
-        i, k, Madr_ki = update[0], update[1], update[2]
-        if wp.static(enable_sleep):
-          if _tree_asleep(tree_awake_in, worldid, dof_treeid[i]):
-            continue
-        wp.atomic_sub(x_out[worldid], i, L[worldid, Madr_ki] * x_out[worldid, k])  # kernel_analyzer: ignore[atomic]
+    # Rows past a given level each have exactly one ancestor at that depth.
+    for adr in range(level_end - 2, level_beg - 1, -1):
+      depth = adr - level_beg
+      start = qLD_fused_row_adr[adr]
+      next_start = qLD_fused_row_adr[adr + 1]
+      for p in range(next_start + tid, end, BLOCK_DIM):
+        data = qLD_fused_rows[p]
+        row = data[0]
+        pos = data[1] + depth
+        i = qLD_fused_rows[start][0] if next_start - start == 1 else M_colind[pos]
+        wp.atomic_sub(x_out[worldid], i, L[worldid, pos] * x_out[worldid, row])  # kernel_analyzer: ignore[atomic]
       _syncthreads()
 
-    # Diagonal multiply (sparse-block dofs only)
-    for dofid in range(tid, NV, BLOCK_DIM):
-      if qLD_block_adr[dofid] == Q_LD_BLOCK_SPARSE:
-        if wp.static(enable_sleep):
-          if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
-            continue
-        x_out[worldid, dofid] *= D[worldid, dofid]
+    for row in range(root + tid, stop, BLOCK_DIM):
+      x_out[worldid, row] *= D[worldid, row]
     _syncthreads()
 
-    # Backward substitution
-    for level in range(NLEVELS):
-      level_idx = level
-      level_offset = level_offsets[level_idx]
-      level_size = level_offsets[level_idx + 1] - level_offset
-
-      for u in range(tid, level_size, BLOCK_DIM):
-        update = all_updates[level_offset + u]
-        i, k, Madr_ki = update[0], update[1], update[2]
-        if wp.static(enable_sleep):
-          if _tree_asleep(tree_awake_in, worldid, dof_treeid[i]):
-            continue
-        wp.atomic_sub(x_out[worldid], k, L[worldid, Madr_ki] * x_out[worldid, i])  # kernel_analyzer: ignore[atomic]
+    # Each thread updates a different row in the backward pass.
+    for adr in range(level_beg, level_end - 1):
+      depth = adr - level_beg
+      start = qLD_fused_row_adr[adr]
+      next_start = qLD_fused_row_adr[adr + 1]
+      for p in range(next_start + tid, end, BLOCK_DIM):
+        data = qLD_fused_rows[p]
+        row = data[0]
+        pos = data[1] + depth
+        i = qLD_fused_rows[start][0] if next_start - start == 1 else M_colind[pos]
+        x_out[worldid, row] = x_out[worldid, row] - L[worldid, pos] * x_out[worldid, i]
       _syncthreads()
 
   return kernel
@@ -4568,7 +4573,7 @@ def _solve_LD_sparse(
   """Computes sparse backsubstitution: x = inv(L'*D*L)*y."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   if m.opt.deterministic & DeterminismType.ATOMICS:
-    block_dim = m.block_dim.solve_LD_sparse_fused if wp.get_device().is_cuda else 1
+    block_dim = m.block_dim.solve_LD_sparse_gather if L.device.is_cuda else 1
     wp.launch(
       _solve_LD_sparse_gather(enable_sleep),
       dim=(d.nworld, m.qLD_fused_level_adr.size - 1, block_dim),
@@ -4578,8 +4583,8 @@ def _solve_LD_sparse(
         m.M_colind,
         m.dof_subtreenum,
         m.qLD_fused_level_adr,
-        m.qLD_fused_pair_adr,
-        m.qLD_fused_pairs,
+        m.qLD_fused_row_adr,
+        m.qLD_fused_rows,
         d.tree_awake,
         L,
         D,
@@ -4590,19 +4595,13 @@ def _solve_LD_sparse(
     )
     return
 
-  nlevels = len(m.qLD_updates)
-  if wp.get_device().is_cuda:
-    dim_block = m.block_dim.solve_LD_sparse_fused
-  else:
-    # Fallback for CPU
-    dim_block = 1
-
+  block_dim = m.block_dim.solve_LD_sparse_fused if L.device.is_cuda else 1
   wp.launch(
-    _solve_LD_sparse_fused(m.nv, nlevels, enable_sleep),
-    dim=(d.nworld, dim_block),
-    inputs=[m.dof_treeid, m.qLD_block_adr, d.tree_awake, L, D, m.qLD_all_updates, m.qLD_level_offsets, y],
+    _solve_LD_sparse_fused(enable_sleep),
+    dim=(d.nworld, m.qLD_fused_level_adr.size - 1, block_dim),
+    inputs=[m.dof_treeid, m.M_colind, m.qLD_fused_level_adr, m.qLD_fused_row_adr, m.qLD_fused_rows, d.tree_awake, L, D, y],
     outputs=[x],
-    block_dim=dim_block,
+    block_dim=block_dim,
   )
 
 
