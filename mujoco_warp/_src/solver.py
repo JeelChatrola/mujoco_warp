@@ -29,6 +29,7 @@ from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.binned import bin_add
+from mujoco_warp._src.binned import bin_merge
 from mujoco_warp._src.binned import bin_value
 from mujoco_warp._src.block_cholesky import clz64
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
@@ -4303,28 +4304,63 @@ def _update_gradient_grad(stable_fast: bool, enable_sleep: bool = False, determi
     ctx_grad_dot_out: wp.array[float],
   ):
     worldid, dofid = wp.tid()
-    if wp.static(enable_sleep):
+    if wp.static(deterministic):
       if ctx_done_in[worldid]:
         return
       if wp.static(stable_fast):
         if state_changed_count_in[worldid] == 0:
           return
-      if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
-        ctx_grad_out[worldid, dofid] = 0.0
-        return
-    update_gradient_grad_fn(
-      qfrc_smooth_in,
-      qfrc_constraint_in,
-      efc_Ma_in,
-      worldid,
-      dofid,
-      state_changed_count_in,
-      ctx_done_in,
-      ctx_grad_out,
-      ctx_grad_dot_out,
-    )
+      local_sum = wp.vec4l()
+      for col in range(dofid, qfrc_smooth_in.shape[1], wp.block_dim()):
+        if wp.static(enable_sleep):
+          if tree_awake_in[worldid, dof_treeid[col]] == 0:
+            ctx_grad_out[worldid, col] = 0.0
+            continue
+        grad = efc_Ma_in[worldid, col] - qfrc_smooth_in[worldid, col] - qfrc_constraint_in[worldid, col]
+        ctx_grad_out[worldid, col] = grad
+        local_sum = bin_add(local_sum, grad * grad)
+      total = wp.tile_reduce(bin_merge, wp.tile(local_sum, preserve_type=True))[0]
+      if dofid == 0:
+        ctx_grad_dot_out[worldid] = bin_value(total)
+    else:
+      if wp.static(enable_sleep):
+        if ctx_done_in[worldid]:
+          return
+        if wp.static(stable_fast):
+          if state_changed_count_in[worldid] == 0:
+            return
+        if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+          ctx_grad_out[worldid, dofid] = 0.0
+          return
+      update_gradient_grad_fn(
+        qfrc_smooth_in,
+        qfrc_constraint_in,
+        efc_Ma_in,
+        worldid,
+        dofid,
+        state_changed_count_in,
+        ctx_done_in,
+        ctx_grad_out,
+        ctx_grad_dot_out,
+      )
 
   return kernel
+
+
+def _launch_newton_gradient(
+  m: types.Model, d: types.Data, ctx: SolverContext, changed: wp.array, done: wp.array, stable_fast: bool = False
+):
+  """Compute each gradient and its squared norm, with one block per world for ordered sums."""
+  det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+  mask_sleep = _hold_sleeping(m)
+  lanes = 32 if d.qacc.device.is_cuda else 1
+  wp.launch(
+    _update_gradient_grad(stable_fast, mask_sleep, det_atomics),
+    dim=(d.nworld, lanes if det_atomics else m.nv),
+    block_dim=lanes if det_atomics else 0,
+    inputs=[m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, changed, done],
+    outputs=[ctx.grad, ctx.grad_dot],
+  )
 
 
 @wp.kernel
@@ -8145,13 +8181,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, grad: bo
       inputs=[d.nefc, ctx.alpha, ctx.done],
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
-    mask_sleep = _hold_sleeping(m)
-    wp.launch(
-      _update_gradient_grad(False, mask_sleep, bool(m.opt.deterministic & types.DeterminismType.ATOMICS)),
-      dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, d.nefc, ctx.done],
-      outputs=[ctx.grad, ctx.grad_dot],
-    )
+    _launch_newton_gradient(m, d, ctx, d.nefc, ctx.done)
 
   if m.opt.solver == types.SolverType.CG:
     _update_mgrad_cg(m, d, ctx)
@@ -8383,14 +8413,7 @@ def _update_gradient_incremental(
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
 
-    det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-    mask_sleep = _hold_sleeping(m)
-    wp.launch(
-      _update_gradient_grad(stable_fast, mask_sleep, det_atomics),
-      dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, changed, ctx.done],
-      outputs=[ctx.grad, ctx.grad_dot],
-    )
+    _launch_newton_gradient(m, d, ctx, changed, ctx.done, stable_fast)
 
   if h_stream is None:
     _update_h_incremental(m, d, ctx)
@@ -11386,8 +11409,6 @@ def _prox_outer_pass(
   nsolving: wp.array[int],
 ):
   is_newton = m.opt.solver == types.SolverType.NEWTON
-  det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  mask_sleep = _hold_sleeping(m)
   incremental = _use_incremental(m, ctx)
 
   if m.opt.iterations != 0 and m.opt.graph_conditional:
@@ -11437,12 +11458,7 @@ def _prox_outer_pass(
       inputs=[d.nefc, ctx.alpha, pctx.skip_mask],
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
-    wp.launch(
-      _update_gradient_grad(False, mask_sleep, det_atomics),
-      dim=(d.nworld, m.nv),
-      inputs=[m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, d.nefc, pctx.skip_mask],
-      outputs=[ctx.grad, ctx.grad_dot],
-    )
+    _launch_newton_gradient(m, d, ctx, d.nefc, pctx.skip_mask)
 
   wp.launch_tiled(
     _prox_step_shift_tiled(is_newton, incremental),

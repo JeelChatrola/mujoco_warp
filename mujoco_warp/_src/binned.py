@@ -26,12 +26,10 @@ import warp as wp
 # width and depth of Warp's deterministic float scatter reduction on CUDA.
 @wp.func_native(
   snippet="""
-  if (value == 0.0f) return bins;
-  if (bins[0] < 0 || !wp::isfinite(value)) {
-    // Keep NaN and either sign of infinity out of the float-to-integer conversion.
-    union { float f; int i; } special;
-    special.i = bins[0] < 0 ? static_cast<int>(bins[1]) : 0;
-    special.f += value;
+  if (value == 0.0f) return wp::vec4l();
+  union { float f; int i; } special;
+  if (!wp::isfinite(value)) {
+    special.f = value;
     return wp::vec4l(-1, special.i, 0, 0);
   }
   // Scale the significand to an integer whose leading bit is in the first
@@ -53,26 +51,51 @@ import warp as wp
   int mid = (rem + (rem < 0 ? -4096 : 4096)) / 8192;
   int lo = rem - mid * 8192;
 
-  // Align both terms to the larger magnitude and discard digits outside
-  // the three retained bins. The first component is one-based (0 = empty).
-  int prev = bins[0] ? static_cast<int>(bins[0] - 1) : index;
-  int shift = index - prev;
-  if (shift > 0) {
-    if (shift > 2) return bins;
-    lo = (shift == 1 ? mid : hi);
-    mid = (shift == 1 ? hi : 0);
-    hi = 0;
-    index = prev;
-  }
-  if (shift < 0) {
-    bins[3] = shift == -1 ? bins[2] : (shift == -2 ? bins[1] : 0);
-    bins[2] = shift == -1 ? bins[1] : 0;
-    bins[1] = 0;
-  }
-  return wp::vec4l(index + 1, bins[1] + hi, bins[2] + mid, bins[3] + lo);
+  return wp::vec4l(index + 1, hi, mid, lo);
 """
 )
-def bin_add(bins: wp.vec4l, value: float) -> wp.vec4l: ...
+def _encode(value: float) -> wp.vec4l: ...
+
+
+@wp.func_native(
+  snippet="""
+  if (a[0] == 0) return b;
+  if (b[0] == 0) return a;
+  // Keep the larger magnitude in a. Special values have the smallest index.
+  if (a[0] > b[0]) {
+    wp::vec4l tmp = b;
+    b = a;
+    a = tmp;
+  }
+  if (a[0] < 0) {
+    if (b[0] >= 0) return a;
+    union { float f; int i; } x, y;
+    x.i = static_cast<int>(a[1]);
+    y.i = static_cast<int>(b[1]);
+    x.f += y.f;
+    return wp::vec4l(-1, x.i, 0, 0);
+  }
+  // Discard only digits below the three retained bins.
+  int shift = static_cast<int>(b[0] - a[0]);
+  if (shift == 0) {
+    a[1] += b[1];
+    a[2] += b[2];
+    a[3] += b[3];
+  } else if (shift == 1) {
+    a[2] += b[1];
+    a[3] += b[2];
+  } else if (shift == 2) {
+    a[3] += b[1];
+  }
+  return a;
+"""
+)
+def bin_merge(a: wp.vec4l, b: wp.vec4l) -> wp.vec4l: ...
+
+
+@wp.func
+def bin_add(bins: wp.vec4l, value: float) -> wp.vec4l:
+  return bin_merge(bins, _encode(value))
 
 
 @wp.func_native(
