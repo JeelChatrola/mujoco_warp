@@ -1743,6 +1743,16 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       y, x = np.mgrid[0:h:th, 0:w:tw].reshape(2, -1)
       start = m.rangefinder_sensor_adr[sid] + y * w + x
       tiles.append(np.stack((start, np.full_like(x, w), np.minimum(tw, w - x), np.minimum(th, h - y)), axis=1))
+  # Extra camera work only pays off if many large box faces could overlap. The second
+  # half extent estimates the size of the largest square that fits on a face. This is
+  # a dispatch heuristic only. Visibility is recomputed from live poses and sizes.
+  m.rangefinder_occlusion = False
+  if mjm.ncam and mjm.ngeom >= 32 and m.nrangefinder - m.nrangefinder_site >= 1024 * mjm.ncam:
+    cameras = mjm.sensor_objid[rf_sensors[~site]]
+    boxes = mjm.geom_type == types.GeomType.BOX
+    if np.count_nonzero(boxes) >= 16 and np.any(mjm.cam_projection[cameras] == types.ProjectionType.PERSPECTIVE):
+      extent = np.sort(mjm.geom_size[boxes], axis=1)[:, 1]
+      m.rangefinder_occlusion = bool(extent @ extent > 0.5 * mjm.stat.extent**2)
   m.rangefinder_tiles = np.concatenate(tiles).astype(np.int32) if tiles else np.empty((0, 4), dtype=np.int32)
 
   m.collision_sensor_adr = np.full(mjm.nsensor, -1)

@@ -1815,6 +1815,7 @@ class Model:
     ntactileweld: number of unique weld bodies with tactile sensors
     nrangefinder: number of rangefinder rays
     nrangefinder_site: number of site-attached rangefinder rays
+    rangefinder_occlusion: test large box scenes for camera occlusion
     nmaxcondim: maximum condim across geoms, pairs, and flexes
     nmaxpyramid: maximum number of pyramid directions
     nflexintcell: total interp cells (non-strain) for passive forces
@@ -2479,6 +2480,7 @@ class Model:
   ntactileweld: int
   nrangefinder: int
   nrangefinder_site: int
+  rangefinder_occlusion: bool
   nmaxcondim: int
   nmaxpyramid: int
   nflexintcell: int
