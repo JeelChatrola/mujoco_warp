@@ -4150,12 +4150,13 @@ def _get_world(array: wp.array, worldid: int) -> np.ndarray:
   return np.asarray(host)[0]
 
 
-def _island_dense_rows(efc_J: np.ndarray, J: np.ndarray, d: types.Data, worldid: int):
+def _island_dense_rows(efc_J: np.ndarray, d: types.Data, groups, worldid: int, *, J: np.ndarray | None = None):
   """Fill the rows of island groups with dense rows (see island.dense_width).
 
   A group's dense rows are a block of efc.J, a row of its n DOFs in group order each.
   """
-  groups = d.island_groups
+  if J is None:
+    J = _get_world(d.efc.J, worldid)[0]
   group_dense = _get_world(groups.group_dense, worldid)
   group_idofadr = _get_world(groups.group_idofadr, worldid)
   idof2dof = _get_world(d.map_idof2dof, worldid)
@@ -4414,7 +4415,7 @@ def get_data_into(
       )
       # groups with dense rows (see island.dense_width) keep them only there, in group-local columns
       if d.island_order:
-        _island_dense_rows(efc_J, J, d, world_id)
+        _island_dense_rows(efc_J, d, d.island_groups, world_id, J=J)
     else:
       efc_J = world(d.efc.J)[:nefc_raw, : mjm.nv]
 
