@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tests the collision driver."""
 
+from functools import partial
 from unittest import mock
 
 import mujoco
@@ -3044,12 +3045,21 @@ class CollisionTest(parameterized.TestCase):
       </mujoco>
       """
     )
-    with wp.ScopedCapture() as capture:
+
+    def collide():
       mjw.kinematics(m, d)
       mjw.collision(m, d)
 
+    # Warp synchronizes after each launch during CUDA verification, which precludes capture.
+    if wp.config.verify_cuda:
+      run_collision = collide
+    else:
+      with wp.ScopedCapture() as capture:
+        collide()
+      run_collision = partial(wp.capture_launch, capture.graph)
+
     # Inside touching contact: pos="0 0 0.15" -> dist=-0.05
-    wp.capture_launch(capture.graph)
+    run_collision()
     self.assertEqual(d.nacon.numpy()[0], 1)
     self.assertEqual(d.contact.dim.numpy()[0], 3)
 
@@ -3057,14 +3067,14 @@ class CollisionTest(parameterized.TestCase):
     qpos = d.qpos.numpy()
     qpos[0, :3] = np.array([0.0, 0.0, 0.22])
     d.qpos.assign(qpos)
-    wp.capture_launch(capture.graph)
+    run_collision()
     self.assertEqual(d.nacon.numpy()[0], 1)
     self.assertEqual(d.contact.dim.numpy()[0], 1)
 
     # Outside gap band: pos="0 0 0.30" (dist=0.10, > gap=0.05) -> constraint released
     qpos[0, :3] = np.array([0.0, 0.0, 0.30])
     d.qpos.assign(qpos)
-    wp.capture_launch(capture.graph)
+    run_collision()
     self.assertEqual(d.nacon.numpy()[0], 0)
 
   @parameterized.parameters(
