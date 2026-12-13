@@ -17,6 +17,8 @@ from functools import lru_cache
 
 import warp as wp
 
+from mujoco_warp._src import util_pkg
+
 
 @wp.func
 def solve_search_sums(grad: float, solution: float):
@@ -387,7 +389,10 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
   vector_size_static: int,
 ):
   WITH_NEWTON_DECREMENT = with_newton_decrement
-  block_size_pad = block_size + 1
+  # Warp 1.15 produces incorrect products for the transposed views of padded
+  # tiles below. Keep the contiguous layout on that runtime.
+  pad = util_pkg.check_version("warp-lang>=1.16.0", installed=wp.__version__)
+  block_size_pad = block_size + int(pad)
   nwords_static = (matrix_size_static // block_size + 63) // 64
 
   @wp.func
@@ -437,7 +442,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
             tj = w * 64 + ctz64(m)
             m = m & (m - wp.uint64(1))
             j = tj * block_size
-            # The transposed operand sits in a tile one column wider: with an odd row stride the
+            # When supported, pad the transposed operand by one column so that the
             # threads of a warp read distinct shared-memory banks.
             R_kj_reg = wp.tile_load(
               U_out,
@@ -489,7 +494,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
                   bounds_check=False,
                   aligned=True,
                 )
-                # The transposed operand sits in a tile one column wider: with an odd row stride the
+                # When supported, pad the transposed operand by one column so that the
                 # threads of a warp read distinct shared-memory banks.
                 R_kj_reg = wp.tile_load(
                   U_out,
