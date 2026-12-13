@@ -940,6 +940,49 @@ def _sensor_body_index(mjm: mujoco.MjModel, ids: np.ndarray, touch: bool = False
   return result
 
 
+def _actuator_moment_range(mjm: mujoco.MjModel) -> np.ndarray:
+  """Return the fixed start and capacity of each actuator's moment row."""
+  trn = mujoco.mjtTrn
+  kind = mjm.actuator_trntype
+  target = mjm.actuator_trnid[:, 0]
+  width = np.zeros(mjm.nactuator, dtype=np.int64)
+  joints = (kind == trn.mjTRN_JOINT) | (kind == trn.mjTRN_JOINTINPARENT)
+  # The joint types are free, ball, slide and hinge, in order.
+  width[joints] = np.array([6, 3, 1, 1])[mjm.jnt_type[target[joints]]]
+  tendons = kind == trn.mjTRN_TENDON
+  width[tendons] = mjm.ten_J_rownnz[target[tendons]]
+  # A body row is compacted after its contacts have contributed.
+  width[kind == trn.mjTRN_BODY] = mjm.nv
+
+  sites = np.flatnonzero((kind == trn.mjTRN_SITE) | (kind == trn.mjTRN_SLIDERCRANK))
+  if sites.size:
+    parent = mjm.dof_parentid.tolist()
+    last = mjm.body_dofadr + mjm.body_dofnum - 1
+    last[0] = -1
+    site_dof = last[mjm.body_weldid[mjm.site_bodyid]]
+    for i in sites:
+      a, b = mjm.actuator_trnid[i]
+      da, db = int(site_dof[a]), int(site_dof[b]) if b >= 0 else -1
+      # A relative site omits the common chain. A slider crank includes it once.
+      relative = kind[i] == trn.mjTRN_SITE
+      count = 0
+      while da >= 0 or db >= 0:
+        if relative and da == db:
+          break
+        dof = max(da, db)
+        if da == dof:
+          da = parent[da]
+        if db == dof:
+          db = parent[db]
+        count += 1
+      width[i] = count
+
+  end = np.cumsum(width)
+  if end.size and end[-1] > min(mjm.nJmom, np.iinfo(np.int32).max):
+    raise ValueError(f"Actuator moment layout needs {end[-1]} entries (nJmom={mjm.nJmom})")
+  return np.column_stack((end - width, width)).astype(np.int32)
+
+
 def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) -> types.Model:
   """Creates a model on device.
 
@@ -1164,6 +1207,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   m.island_tree_nv = _island_tree_nv(mjm.tree_dofnum)
   m.nv_pad = _get_padded_sizes(mjm, 0)[1]
+  m.actuator_moment_range = _actuator_moment_range(mjm)
   m.nacttrnbody = (mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY).sum()
   m.nsensortaxel = mjm.mesh_vertnum[mjm.sensor_objid[mjm.sensor_type == mujoco.mjtSensor.mjSENS_TACTILE]].sum()
   # rangefinder ray counts (1 per site sensor, width * height per camera sensor)

@@ -1470,6 +1470,75 @@ class SmoothTest(parameterized.TestCase):
     _assert_eq(d.cvel.numpy()[0], mjd.cvel, "cvel")
     _assert_eq(d.cdof_dot.numpy()[0], mjd.cdof_dot, "cdof_dot")
 
+  @parameterized.parameters(1, 2)
+  def test_transmission_layout(self, nworld):
+    """Relative sites omit common ancestors, slider cranks and world sites retain them."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <default><geom contype="0" conaffinity="0" size=".05"/></default>
+        <worldbody>
+          <body>
+            <freejoint name="root"/>
+            <geom/>
+            <body pos="0 0 .3">
+              <joint name="axis" axis="0 1 0"/>
+              <geom/>
+              <site name="a" pos=".1 0 0"/>
+              <body><site name="weld" pos=".2 0 0"/></body>
+            </body>
+            <body pos=".15 .1 .4">
+              <joint name="arm" type="ball"/>
+              <geom/>
+              <site name="b" pos=".05 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon><fixed name="t"><joint joint="axis" coef=".2"/></fixed></tendon>
+        <actuator>
+          <motor site="a" refsite="weld"/>
+          <motor joint="root" gear=".2 0 .3 .4 .5 .6"/>
+          <motor site="weld" refsite="b" gear=".1 .2 .3 .4 .5 .6"/>
+          <motor jointinparent="arm" gear="0 1 0"/>
+          <motor cranklength=".6" cranksite="weld" slidersite="b"/>
+          <motor tendon="t"/>
+          <motor site="a" gear="1 0 0"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    refs = [mjd]
+    if nworld == 2:
+      moved = mujoco.MjData(mjm)
+      moved.qpos[7] = 0.2
+      mujoco.mj_forward(mjm, moved)
+      refs.append(moved)
+      d.qpos.assign(np.stack([r.qpos for r in refs]).astype(np.float32))
+      mjw.fwd_kinematics(m, d)
+      mjw.tendon(m, d)
+    for det in (False, True):
+      m.opt.deterministic = det
+      for arr in (d.moment_rownnz, d.moment_rowadr, d.moment_colind):
+        arr.fill_(-1)
+      d.actuator_moment.fill_(wp.inf)
+      d.actuator_length.fill_(wp.inf)
+      mjw.transmission(m, d)
+      for w, ref in enumerate(refs):
+        rows = d.moment_rownnz.numpy()[w]
+        offsets = d.moment_rowadr.numpy()[w]
+        np.testing.assert_array_equal(rows, [0, 6, 4, 3, 10, 1, 7])
+        np.testing.assert_array_equal(offsets, np.cumsum(rows) - rows)
+        # MuJoCo also drops numerical zeros in slider-crank rows.
+        expected = np.zeros((mjm.nu, mjm.nv))
+        actual = np.zeros_like(expected)
+        mujoco.mju_sparse2dense(expected, ref.actuator_moment, ref.moment_rownnz, ref.moment_rowadr, ref.moment_colind)
+        mujoco.mju_sparse2dense(actual, d.actuator_moment.numpy()[w], rows, offsets, d.moment_colind.numpy()[w])
+        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(d.actuator_length.numpy()[w], ref.actuator_length, rtol=1e-5, atol=1e-5)
+      if nworld == 2:
+        self.assertFalse(np.array_equal(d.actuator_length.numpy()[0], d.actuator_length.numpy()[1]))
+
   @parameterized.parameters("pendula.xml", "actuation/site.xml", "actuation/slidercrank.xml")
   def test_transmission(self, xml):
     """Tests transmission."""
