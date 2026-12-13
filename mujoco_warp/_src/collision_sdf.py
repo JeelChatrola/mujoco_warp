@@ -79,8 +79,6 @@ class MeshData:
   pos: wp.vec3
   mat: wp.mat33
   size: wp.vec3
-  pnt: wp.vec3
-  vec: wp.vec3
   valid: bool = False
 
 
@@ -466,6 +464,41 @@ def sample_volume_grad(xyz: wp.vec3, volume_data: VolumeData) -> wp.vec3:
 
 
 @wp.func
+def _mesh_ray_distance(mesh_data: MeshData, p: wp.vec3, direction: wp.vec3) -> float:
+  dist, _ = ray_mesh(
+    mesh_data.nmeshface,
+    mesh_data.bvh_child,
+    mesh_data.bvh_nodeid,
+    mesh_data.bvh_aabb,
+    mesh_data.mesh_vertadr,
+    mesh_data.mesh_faceadr,
+    mesh_data.mesh_bvhadr,
+    mesh_data.mesh_vert,
+    mesh_data.mesh_face,
+    mesh_data.bvh_next,
+    mesh_data.data_id,
+    mesh_data.pos,
+    mesh_data.mat,
+    mesh_data.size,
+    p,
+    direction,
+  )
+  return dist
+
+
+@wp.func
+def _mesh_sdf(mesh_data: MeshData, p: wp.vec3, need_distance: bool) -> Tuple[float, wp.vec3]:
+  # The gradient and the sign of the distance use the same ray towards the mesh origin.
+  direction = -wp.normalize(p)
+  dist = _mesh_ray_distance(mesh_data, p, direction)
+  if dist > wp.norm_l2(p):
+    if need_distance:
+      dist = -_mesh_ray_distance(mesh_data, p, -direction)
+    return dist, wp.vec3(1.0)
+  return dist, wp.vec3(-1.0)
+
+
+@wp.func
 def sdf(type: int, p: wp.vec3, attr: vec_pluginattr, sdf_type: int, volume_data: VolumeData, mesh_data: MeshData) -> float:
   # extract first 3 elements as vec3 for primitive sdf functions
   attr_vec3 = wp.vec3(attr[0], attr[1], attr[2])
@@ -482,46 +515,7 @@ def sdf(type: int, p: wp.vec3, attr: vec_pluginattr, sdf_type: int, volume_data:
   elif type == GeomType.ELLIPSOID:
     return ellipsoid(p, attr_vec3)
   elif type == GeomType.MESH and mesh_data.valid:
-    mesh_data.pnt = p
-    mesh_data.vec = -wp.normalize(p)
-    dist, normal = ray_mesh(
-      mesh_data.nmeshface,
-      mesh_data.bvh_child,
-      mesh_data.bvh_nodeid,
-      mesh_data.bvh_aabb,
-      mesh_data.mesh_vertadr,
-      mesh_data.mesh_faceadr,
-      mesh_data.mesh_bvhadr,
-      mesh_data.mesh_vert,
-      mesh_data.mesh_face,
-      mesh_data.bvh_next,
-      mesh_data.data_id,
-      mesh_data.pos,
-      mesh_data.mat,
-      mesh_data.size,
-      mesh_data.pnt,
-      mesh_data.vec,
-    )
-    if dist > wp.norm_l2(p):
-      dist, normal = ray_mesh(
-        mesh_data.nmeshface,
-        mesh_data.bvh_child,
-        mesh_data.bvh_nodeid,
-        mesh_data.bvh_aabb,
-        mesh_data.mesh_vertadr,
-        mesh_data.mesh_faceadr,
-        mesh_data.mesh_bvhadr,
-        mesh_data.mesh_vert,
-        mesh_data.mesh_face,
-        mesh_data.bvh_next,
-        mesh_data.data_id,
-        mesh_data.pos,
-        mesh_data.mat,
-        mesh_data.size,
-        mesh_data.pnt,
-        -mesh_data.vec,
-      )
-      return -dist
+    dist, _ = _mesh_sdf(mesh_data, p, True)
     return dist
   elif type == GeomType.SDF:
     if sdf_type == -1:
@@ -554,31 +548,8 @@ def sdf_grad(
   elif type == GeomType.ELLIPSOID:
     return grad_ellipsoid(p, attr_vec3)
   elif type == GeomType.MESH and mesh_data.valid:
-    mesh_data.pnt = p
-    mesh_data.vec = -wp.normalize(p)
-    dist, normal = ray_mesh(
-      mesh_data.nmeshface,
-      mesh_data.bvh_child,
-      mesh_data.bvh_nodeid,
-      mesh_data.bvh_aabb,
-      mesh_data.mesh_vertadr,
-      mesh_data.mesh_faceadr,
-      mesh_data.mesh_bvhadr,
-      mesh_data.mesh_vert,
-      mesh_data.mesh_face,
-      mesh_data.bvh_next,
-      mesh_data.data_id,
-      mesh_data.pos,
-      mesh_data.mat,
-      mesh_data.size,
-      mesh_data.pnt,
-      mesh_data.vec,
-    )
-    if dist > wp.norm_l2(p):
-      return wp.vec3(1.0)
-    else:
-      return wp.vec3(-1.0)
-
+    _, grad = _mesh_sdf(mesh_data, p, False)
+    return grad
   elif type == GeomType.SDF:
     if sdf_type == -1:
       return sample_volume_grad(p, volume_data)
@@ -629,9 +600,12 @@ def compute_grad(
   mesh_data1: MeshData,
   mesh_data2: MeshData,
 ) -> Tuple[wp.vec3, float]:
-  A = sdf(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
+  if type1 == GeomType.MESH and mesh_data1.valid:
+    A, grad1 = _mesh_sdf(mesh_data1, p1, True)
+  else:
+    A = sdf(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
+    grad1 = sdf_grad(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
   B = sdf(GeomType.SDF, p2, params.attr2, sdf_type2, volume_data2, mesh_data2)
-  grad1 = sdf_grad(type1, p1, params.attr1, sdf_type1, volume_data1, mesh_data1)
   grad2 = sdf_grad(GeomType.SDF, p2, params.attr2, sdf_type2, volume_data2, mesh_data2)
   grad1_transformed = wp.transpose(params.rel_mat) * grad1
   if sfd_intersection:
@@ -1021,8 +995,6 @@ def _sdf_narrowphase(
   mesh_data1.pos = geom1.pos
   mesh_data1.mat = geom1.rot
   mesh_data1.size = geom1.size
-  mesh_data1.pnt = wp.vec3(-1.0)
-  mesh_data1.vec = wp.vec3(0.0)
   mesh_data1.valid = True
 
   mesh_data2.nmeshface = nmeshface
@@ -1039,8 +1011,6 @@ def _sdf_narrowphase(
   mesh_data2.pos = geom2.pos
   mesh_data2.mat = geom2.rot
   mesh_data2.size = geom2.size
-  mesh_data2.pnt = wp.vec3(-1.0)
-  mesh_data2.vec = wp.vec3(0.0)
   mesh_data2.valid = True
 
   x_g2 = wp.vec3(
