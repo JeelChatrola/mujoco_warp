@@ -66,9 +66,14 @@ class VolumeData:
 @wp.struct
 class MeshData:
   nmeshface: int
+  bvh_child: wp.array[wp.vec2i]
+  bvh_nodeid: wp.array[int]
+  bvh_aabb: wp.array2d[wp.vec3]
+  bvh_next: wp.array[int]
   mesh_vertadr: wp.array[int]
   mesh_vert: wp.array[wp.vec3]
   mesh_faceadr: wp.array[int]
+  mesh_bvhadr: wp.array[int]
   mesh_face: wp.array[wp.vec3i]
   data_id: int
   pos: wp.vec3
@@ -481,8 +486,13 @@ def sdf(type: int, p: wp.vec3, attr: vec_pluginattr, sdf_type: int, volume_data:
     mesh_data.vec = -wp.normalize(p)
     dist, normal = ray_mesh(
       mesh_data.nmeshface,
+      mesh_data.bvh_child,
+      mesh_data.bvh_nodeid,
+      mesh_data.bvh_aabb,
+      mesh_data.bvh_next,
       mesh_data.mesh_vertadr,
       mesh_data.mesh_faceadr,
+      mesh_data.mesh_bvhadr,
       mesh_data.mesh_vert,
       mesh_data.mesh_face,
       mesh_data.data_id,
@@ -495,8 +505,13 @@ def sdf(type: int, p: wp.vec3, attr: vec_pluginattr, sdf_type: int, volume_data:
     if dist > wp.norm_l2(p):
       dist, normal = ray_mesh(
         mesh_data.nmeshface,
+        mesh_data.bvh_child,
+        mesh_data.bvh_nodeid,
+        mesh_data.bvh_aabb,
+        mesh_data.bvh_next,
         mesh_data.mesh_vertadr,
         mesh_data.mesh_faceadr,
+        mesh_data.mesh_bvhadr,
         mesh_data.mesh_vert,
         mesh_data.mesh_face,
         mesh_data.data_id,
@@ -543,8 +558,13 @@ def sdf_grad(
     mesh_data.vec = -wp.normalize(p)
     dist, normal = ray_mesh(
       mesh_data.nmeshface,
+      mesh_data.bvh_child,
+      mesh_data.bvh_nodeid,
+      mesh_data.bvh_aabb,
+      mesh_data.bvh_next,
       mesh_data.mesh_vertadr,
       mesh_data.mesh_faceadr,
+      mesh_data.mesh_bvhadr,
       mesh_data.mesh_vert,
       mesh_data.mesh_face,
       mesh_data.data_id,
@@ -781,6 +801,10 @@ def _sdf_narrowphase(
   nmeshface: int,
   opt_fricmix: int,
   opt_solmix: int,
+  bvh_child: wp.array[wp.vec2i],
+  bvh_nodeid: wp.array[int],
+  bvh_aabb: wp.array2d[wp.vec3],
+  bvh_next: wp.array[int],
   oct_child: wp.array[vec8i],
   oct_aabb: wp.array2d[wp.vec3],
   oct_coeff: wp.array[vec8],
@@ -799,6 +823,7 @@ def _sdf_narrowphase(
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
   mesh_faceadr: wp.array[int],
+  mesh_bvhadr: wp.array[int],
   mesh_octadr: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
@@ -983,9 +1008,14 @@ def _sdf_narrowphase(
   )
 
   mesh_data1.nmeshface = nmeshface
+  mesh_data1.bvh_child = bvh_child
+  mesh_data1.bvh_nodeid = bvh_nodeid
+  mesh_data1.bvh_aabb = bvh_aabb
+  mesh_data1.bvh_next = bvh_next
   mesh_data1.mesh_vertadr = mesh_vertadr
   mesh_data1.mesh_vert = mesh_vert
   mesh_data1.mesh_faceadr = mesh_faceadr
+  mesh_data1.mesh_bvhadr = mesh_bvhadr
   mesh_data1.mesh_face = mesh_face
   mesh_data1.data_id = geom_dataid[dataid_setid, g1]
   mesh_data1.pos = geom1.pos
@@ -996,9 +1026,14 @@ def _sdf_narrowphase(
   mesh_data1.valid = True
 
   mesh_data2.nmeshface = nmeshface
+  mesh_data2.bvh_child = bvh_child
+  mesh_data2.bvh_nodeid = bvh_nodeid
+  mesh_data2.bvh_aabb = bvh_aabb
+  mesh_data2.bvh_next = bvh_next
   mesh_data2.mesh_vertadr = mesh_vertadr
   mesh_data2.mesh_vert = mesh_vert
   mesh_data2.mesh_faceadr = mesh_faceadr
+  mesh_data2.mesh_bvhadr = mesh_bvhadr
   mesh_data2.mesh_face = mesh_face
   mesh_data2.data_id = geom_dataid[dataid_setid, g2]
   mesh_data2.pos = geom2.pos
@@ -1096,6 +1131,10 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       m.nmeshface,
       m.opt.fricmix,
       m.opt.solmix,
+      m.bvh_child,
+      m.bvh_nodeid,
+      m.bvh_aabb,
+      m.bvh_next,
       m.oct_child,
       m.oct_aabb,
       m.oct_coeff,
@@ -1114,6 +1153,7 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       m.mesh_vertadr,
       m.mesh_vertnum,
       m.mesh_faceadr,
+      m.mesh_bvhadr,
       m.mesh_octadr,
       m.mesh_graphadr,
       m.mesh_hullvertadr,

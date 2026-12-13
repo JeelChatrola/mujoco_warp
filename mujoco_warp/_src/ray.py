@@ -692,8 +692,13 @@ def ray_hfield(
 def ray_mesh(
   # Model:
   nmeshface: int,
+  bvh_child: wp.array[wp.vec2i],
+  bvh_nodeid: wp.array[int],
+  bvh_aabb: wp.array2d[wp.vec3],
+  bvh_next: wp.array[int],
   mesh_vertadr: wp.array[int],
   mesh_faceadr: wp.array[int],
+  mesh_bvhadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_face: wp.array[wp.vec3i],
   # In:
@@ -718,32 +723,61 @@ def ray_mesh(
   x = float(-1.0)
   normal = wp.vec3()
 
-  # get mesh vertex data range
   vert_start = mesh_vertadr[data_id]
-
-  # get mesh face and vertex data
   face_start = mesh_faceadr[data_id]
+  root = mesh_bvhadr[data_id]
+  if root < 0:
+    # Without a tree, retain the linear scan.
+    face_end = mesh_faceadr[data_id + 1] if data_id + 1 < mesh_faceadr.shape[0] else nmeshface
+    for i in range(face_start, face_end):
+      face = mesh_face[i]
+      v0 = mesh_vert[vert_start + face.x]
+      v1 = mesh_vert[vert_start + face.y]
+      v2 = mesh_vert[vert_start + face.z]
+      dist, normal_tri = _ray_triangle(v0, v1, v2, pnt, vec, b0, b1)
+      if dist >= 0.0 and (x < 0.0 or dist < x):
+        x = dist
+        normal = normal_tri
+    return x, mat @ normal
 
-  if data_id + 1 < mesh_faceadr.shape[0]:
-    face_end = mesh_faceadr[data_id + 1]
-  else:
-    face_end = nmeshface
+  # As in MuJoCo's ray_meshTree, widen the slabs in position space before division.
+  # Four float32 epsilons cover narrowing the vertices and subtracting the origin.
+  inv = wp.vec3()
+  pad = wp.vec3()
+  center = bvh_aabb[root, 0]
+  half = bvh_aabb[root, 1]
+  for axis in range(3):
+    inv[axis] = 1.0 / vec[axis] if vec[axis] != 0.0 else wp.inf
+    pad[axis] = 4.0 * 1.1920929e-7 * (wp.abs(center[axis]) + half[axis] + wp.abs(pnt[axis])) + MJ_MINVAL
 
-  # iterate through all faces
-  for i in range(face_start, face_end):
-    # get vertices for this face
-    v_idx = mesh_face[i]
+  node = root
+  best = int(-1)
+  max_t = float(wp.inf)
+  while node >= 0:
+    offset = bvh_aabb[node, 0] - pnt
+    radius = bvh_aabb[node, 1] + pad
+    t0 = wp.cw_mul(offset - radius, inv)
+    t1 = wp.cw_mul(offset + radius, inv)
+    near = wp.max(wp.min(t0, t1))
+    far = wp.min(wp.max(t0, t1))
+    if wp.max(near, 0.0) <= wp.min(far, max_t):
+      fid = bvh_nodeid[node]
+      if fid < 0:
+        node = root + bvh_child[node][0]
+        continue
 
-    # create triangle struct
-    v0 = mesh_vert[vert_start + v_idx.x]
-    v1 = mesh_vert[vert_start + v_idx.y]
-    v2 = mesh_vert[vert_start + v_idx.z]
-
-    # calculate intersection
-    dist, normal_tri = _ray_triangle(v0, v1, v2, pnt, vec, b0, b1)
-    if dist >= 0 and (x < 0 or dist < x):
-      x = dist
-      normal = normal_tri
+      face = mesh_face[face_start + fid]
+      v0 = mesh_vert[vert_start + face.x]
+      v1 = mesh_vert[vert_start + face.y]
+      v2 = mesh_vert[vert_start + face.z]
+      dist, normal_tri = _ray_triangle(v0, v1, v2, pnt, vec, b0, b1)
+      # Keep the first face in mesh order for equal distances, independent of traversal order.
+      if dist >= 0.0 and (x < 0.0 or dist < x or (dist == x and fid < best)):
+        x = dist
+        normal = normal_tri
+        best = fid
+        max_t = x * 1.0001 + MJ_MINVAL
+    node = bvh_next[node]
 
   normal = mat @ normal
 
@@ -866,6 +900,10 @@ def _ray_geom_mesh(
   # Model:
   nmeshface: int,
   body_weldid: wp.array[int],
+  bvh_child: wp.array[wp.vec2i],
+  bvh_nodeid: wp.array[int],
+  bvh_aabb: wp.array2d[wp.vec3],
+  bvh_next: wp.array[int],
   geom_type: wp.array[int],
   geom_bodyid: wp.array[int],
   geom_dataid: wp.array2d[int],
@@ -875,6 +913,7 @@ def _ray_geom_mesh(
   geom_rgba: wp.array2d[wp.vec4],
   mesh_vertadr: wp.array[int],
   mesh_faceadr: wp.array[int],
+  mesh_bvhadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_face: wp.array[wp.vec3i],
   hfield_size: wp.array[wp.vec4],
@@ -914,8 +953,13 @@ def _ray_geom_mesh(
     if type == GeomType.MESH:
       return ray_mesh(
         nmeshface,
+        bvh_child,
+        bvh_nodeid,
+        bvh_aabb,
+        bvh_next,
         mesh_vertadr,
         mesh_faceadr,
+        mesh_bvhadr,
         mesh_vert,
         mesh_face,
         geom_dataid[worldid % geom_dataid.shape[0], geomid],
@@ -952,6 +996,10 @@ def _ray(
   ngeom: int,
   nmeshface: int,
   body_weldid: wp.array[int],
+  bvh_child: wp.array[wp.vec2i],
+  bvh_nodeid: wp.array[int],
+  bvh_aabb: wp.array2d[wp.vec3],
+  bvh_next: wp.array[int],
   geom_type: wp.array[int],
   geom_bodyid: wp.array[int],
   geom_dataid: wp.array2d[int],
@@ -961,6 +1009,7 @@ def _ray(
   geom_rgba: wp.array2d[wp.vec4],
   mesh_vertadr: wp.array[int],
   mesh_faceadr: wp.array[int],
+  mesh_bvhadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_face: wp.array[wp.vec3i],
   hfield_size: wp.array[wp.vec4],
@@ -1007,6 +1056,10 @@ def _ray(
       dist, normal = _ray_geom_mesh(
         nmeshface,
         body_weldid,
+        bvh_child,
+        bvh_nodeid,
+        bvh_aabb,
+        bvh_next,
         geom_type,
         geom_bodyid,
         geom_dataid,
@@ -1016,6 +1069,7 @@ def _ray(
         geom_rgba,
         mesh_vertadr,
         mesh_faceadr,
+        mesh_bvhadr,
         mesh_vert,
         mesh_face,
         hfield_size,
@@ -1342,6 +1396,10 @@ def rays(
         m.ngeom,
         m.nmeshface,
         m.body_weldid,
+        m.bvh_child,
+        m.bvh_nodeid,
+        m.bvh_aabb,
+        m.bvh_next,
         m.geom_type,
         m.geom_bodyid,
         m.geom_dataid,
@@ -1351,6 +1409,7 @@ def rays(
         m.geom_rgba,
         m.mesh_vertadr,
         m.mesh_faceadr,
+        m.mesh_bvhadr,
         m.mesh_vert,
         m.mesh_face,
         m.hfield_size,

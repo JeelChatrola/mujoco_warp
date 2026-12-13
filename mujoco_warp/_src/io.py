@@ -189,6 +189,24 @@ def _dense_J_to_sparse(
       adr += cols.size
 
 
+def _mesh_bvh_next(mjm: mujoco.MjModel) -> np.ndarray:
+  """Builds escape links for stackless traversal of all mesh BVHs."""
+  escape = np.full(mjm.nbvhstatic, -1, dtype=np.int32)
+  roots = mjm.mesh_bvhadr[mjm.mesh_bvhadr >= 0]
+  nodes = roots
+  while nodes.size:
+    # Children are relative to their own tree. A left subtree leads to its sibling,
+    # a right subtree to the first node after the parent (or the end of the tree).
+    branches = mjm.bvh_nodeid[nodes] < 0
+    nodes, roots = nodes[branches], roots[branches]
+    left, right = mjm.bvh_child[nodes].T + roots
+    escape[left] = right
+    escape[right] = escape[nodes]
+    nodes = np.concatenate((left, right))
+    roots = np.tile(roots, 2)
+  return escape
+
+
 def _mesh_hull_blocks(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
   """Packs 4-wide SoA hull edge blocks from mesh_graph, as the MuJoCo compiler does.
 
@@ -1007,6 +1025,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # create model
   m = types.Model(**{f.name: getattr(mjm, f.name, None) for f in dataclasses.fields(types.Model)})
+  m.bvh_next = _mesh_bvh_next(mjm)
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   if m.mesh_hullvertadr is None:
     m.mesh_hullvertadr, m.mesh_hullblk, m.mesh_hulledge_vert, m.mesh_hulledge_id = _mesh_hull_blocks(mjm)

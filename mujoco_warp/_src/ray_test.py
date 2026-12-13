@@ -359,6 +359,42 @@ class RayTest(parameterized.TestCase):
     _assert_eq(bvh_dist_np, dist_np, "bvh dist")
     _assert_eq(bvh_normal_np, normal_np, "bvh normal")
 
+  @parameterized.parameters(1, 2)
+  def test_mesh_bvh_matches_face_scan(self, nworld):
+    """Check both trees, including axis-parallel, interior, non-unit and grazing rays."""
+    mjm, mjd, m, d = test_data.fixture("ray.xml", nworld=nworld)
+    origins = np.array([[1.01, 0.985, 2], [2, 1, 2], [2, 1, 1], [2, 1.5, 2], [2.5, 1.5, 2], [2, 2, 2]], dtype=np.float32)
+    directions = np.array([[0, 0, -2], [0, 0, -1], [0, 0.2, 1], [0, -1, -2], [0, 0, 1], [-1, -1, -1]], dtype=np.float32)
+    nray = len(origins)
+    origins = np.tile(origins, (nworld, 1, 1))
+    origins[1:, :, 2] += 0.2
+    directions = np.tile(directions, (nworld, 1, 1))
+    pnt = wp.array(origins, dtype=wp.vec3)
+    vec = wp.array(directions, dtype=wp.vec3)
+
+    def cast():
+      dist = wp.full((nworld, nray), wp.inf, dtype=float)
+      geomid = wp.full((nworld, nray), -2, dtype=int)
+      normal = wp.full((nworld, nray), wp.vec3(wp.inf), dtype=wp.vec3)
+      mjw.rays(m, d, pnt, vec, vec6(-1, -1, -1, -1, -1, -1), True, wp.full(nray, -1, dtype=int), dist, geomid, normal)
+      return dist.numpy(), geomid.numpy(), normal.numpy()
+
+    dist, geomid, normal = cast()
+    # The fallback scans faces in index order and must choose the same normals on ties.
+    m.mesh_bvhadr.fill_(-1)
+    ref_dist, ref_id, ref_normal = cast()
+    np.testing.assert_array_equal(geomid, ref_id)
+    _assert_eq(dist, ref_dist, "dist")
+    _assert_eq(normal, ref_normal, "normal")
+    for worldid in range(nworld):
+      for i in range(nray):
+        geom = np.empty(1, dtype=np.int32)
+        t = mujoco.mj_ray(mjm, mjd, origins[worldid, i], directions[worldid, i], None, 1, -1, geom)
+        self.assertEqual(geomid[worldid, i], geom[0])
+        _assert_eq(dist[worldid, i], t, "dist")
+    if nworld == 2:
+      self.assertFalse(np.array_equal(dist[0], dist[1]))
+
   def test_ray_hfield(self):
     mjm, mjd, m, d = test_data.fixture("ray.xml")
 
