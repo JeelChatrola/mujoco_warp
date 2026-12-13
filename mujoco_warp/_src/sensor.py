@@ -2828,7 +2828,7 @@ def _zero_sensor(
 
 
 @wp.func
-def _incident_sensor(slot: int, geom: wp.vec2i, geom_bodyid: wp.array[int], bybody: wp.array2d[int]) -> int:
+def _incident_sensor(geom_bodyid: wp.array[int], slot: int, geom: wp.vec2i, bybody: wp.array2d[int]) -> int:
   """Return a sensor candidate from one side of a contact, skipping padding and duplicate bodies."""
   width = bybody.shape[1]
   side = slot // width
@@ -2878,7 +2878,7 @@ def _sensor_touch(deterministic: bool = False):
       return
 
     if sensor_touch_bybody.shape[1]:
-      sensortouchadrid = _incident_sensor(sensortouchadrid, contact_geom_in[conid], geom_bodyid, sensor_touch_bybody)
+      sensortouchadrid = _incident_sensor(geom_bodyid, sensortouchadrid, contact_geom_in[conid], sensor_touch_bybody)
       if sensortouchadrid < 0:
         return
 
@@ -3262,7 +3262,7 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
       return
 
     if sensor_contact_bybody.shape[1]:
-      contactsensorid = _incident_sensor(contactsensorid, contact_geom_in[contactid], geom_bodyid, sensor_contact_bybody)
+      contactsensorid = _incident_sensor(geom_bodyid, contactsensorid, contact_geom_in[contactid], sensor_contact_bybody)
       if contactsensorid < 0:
         return
 
