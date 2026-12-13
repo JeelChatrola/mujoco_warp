@@ -1665,10 +1665,10 @@ def dof_damping_total(
   dof_jntid: wp.array[int],
   dof_damping: wp.array2d[float],
   dof_dampingpoly: wp.array2d[wp.vec2],
-  jnt_actuatorlist: wp.array[int],
   actuator_damping: wp.array2d[float],
   actuator_dampingpoly: wp.array2d[wp.vec2],
   actuator_gear: wp.array2d[wp.spatial_vector],
+  jnt_actuatorlist: wp.array[int],
   # In:
   worldid: int,
   dofid: int,
@@ -1695,10 +1695,10 @@ def tendon_damping_total(
   tendon_actuatorid: wp.array[int],
   tendon_damping: wp.array2d[float],
   tendon_dampingpoly: wp.array2d[wp.vec2],
-  tendon_actuatorlist: wp.array[int],
   actuator_damping: wp.array2d[float],
   actuator_dampingpoly: wp.array2d[wp.vec2],
   actuator_gear: wp.array2d[wp.spatial_vector],
+  tendon_actuatorlist: wp.array[int],
   # In:
   worldid: int,
   tenid: int,
@@ -1805,9 +1805,9 @@ def dof_armature_total(
   jnt_actuatorid: wp.array[int],
   dof_jntid: wp.array[int],
   dof_armature: wp.array2d[float],
-  jnt_actuatorlist: wp.array[int],
   actuator_armature: wp.array2d[float],
   actuator_gear: wp.array2d[wp.spatial_vector],
+  jnt_actuatorlist: wp.array[int],
   # In:
   worldid: int,
   dofid: int,
@@ -1823,9 +1823,9 @@ def tendon_armature_total(
   # Model:
   tendon_actuatorid: wp.array[int],
   tendon_armature: wp.array2d[float],
-  tendon_actuatorlist: wp.array[int],
   actuator_armature: wp.array2d[float],
   actuator_gear: wp.array2d[wp.spatial_vector],
+  tendon_actuatorlist: wp.array[int],
   # In:
   worldid: int,
   tenid: int,
