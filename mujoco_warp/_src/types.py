@@ -2553,7 +2553,7 @@ class Model:
   body_freeadr: array("nbodyfree", int)
   jnt_limited_slide_hinge_adr: array("njnt_limited_slide_hinge", int)
   jnt_limited_ball_adr: array("njnt_limited_ball", int)
-  body_isdofancestor: array("nbody", "nv_pad", int)
+  body_isdofancestor: array("nbody", "nv_pad", bool)
   nxn_geom_pair: array("nnxn_geom_pair", wp.vec2i)
   nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_pairid: array("nnxn_geom_pair", wp.vec2i)

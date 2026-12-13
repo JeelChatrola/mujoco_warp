@@ -589,7 +589,7 @@ def _gravity_force(
   dof_bodyid: wp.array[int],
   flg_gravcomp: wp.array[int],
   body_subtreenum: wp.array[int],
-  body_isdofancestor: wp.array2d[int],
+  body_isdofancestor: wp.array2d[bool],
   # Data in:
   xipos_in: wp.array2d[wp.vec3],
   subtree_com_in: wp.array2d[wp.vec3],
@@ -910,7 +910,7 @@ def _qfrc_adhesion(nv: int, deterministic: bool = False):
     body_dofadr: wp.array[int],
     dof_bodyid: wp.array[int],
     geom_bodyid: wp.array[int],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     # Data in:
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],

@@ -628,7 +628,7 @@ def _flex_edges(
   flexedge_J_rownnz: wp.array[int],
   flexedge_J_rowadr: wp.array[int],
   flexedge_J_colind: wp.array[int],
-  body_isdofancestor: wp.array2d[int],
+  body_isdofancestor: wp.array2d[bool],
   flex_edgeflexid: wp.array[int],
   # Data in:
   qvel_in: wp.array2d[float],
@@ -685,8 +685,8 @@ def _flex_edges(
       a1 = db == b1
       a2 = db == b2
     else:
-      a1 = body_isdofancestor[b1, dofid] != 0
-      a2 = body_isdofancestor[b2, dofid] != 0
+      a1 = body_isdofancestor[b1, dofid]
+      a2 = body_isdofancestor[b2, dofid]
     J_val = float(0.0)
     if a1:
       J_val -= wp.dot(cdof_lin + wp.cross(cdof_ang, offset1), edge)
@@ -3684,7 +3684,7 @@ def _transmission(deterministic: bool = False):
     actuator_trnid: wp.array[wp.vec2i],
     actuator_cranklength: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     # Data in:
     qpos_in: wp.array2d[float],
     site_xpos_in: wp.array2d[wp.vec3],
@@ -4114,7 +4114,7 @@ def _transmission_body_moment(
     body_rootid: wp.array[int],
     dof_bodyid: wp.array[int],
     geom_bodyid: wp.array[int],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     actuator_trntype_body_adr: wp.array[int],
     body_trnrange: wp.array[wp.vec2i],
     # Data in:

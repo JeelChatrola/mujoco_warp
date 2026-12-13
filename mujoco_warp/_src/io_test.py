@@ -496,6 +496,34 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(data.qpos, [0.25])
     np.testing.assert_array_equal(data.qvel, [0.5])
 
+  def test_body_dof_mask(self):
+    """Welded descendants inherit the same mask, with false padding for tile loads."""
+    mjm = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint/><geom size=".1"/>
+            <body>
+              <geom size=".1"/>
+              <body><joint/><geom size=".1"/></body>
+            </body>
+            <body><joint/><geom size=".1"/></body>
+          </body>
+          <body><joint/><geom size=".1"/></body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m = put_model(mjm)
+    mask = m.body_isdofancestor.numpy()
+    self.assertEqual(mask.dtype, np.bool_)
+    self.assertEqual(mask.shape, (m.nbody, m.nv_pad))
+    expected = np.zeros_like(mask)
+    expected[1:5, 0] = True
+    expected[3, 1] = expected[4, 2] = expected[5, 3] = True
+    np.testing.assert_array_equal(mask, expected)
+
   @parameterized.parameters((23, 24), (47, 48), (48, 48), (49, 64), (63, 64), (64, 80), (79, 80), (80, 96))
   def test_augmented_cholesky_padding(self, nv, expected):
     """16-byte rows up to H_ONE_TILE_MAX, the blocked Cholesky's augmented tiles past it."""

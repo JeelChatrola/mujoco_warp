@@ -1544,7 +1544,7 @@ def _qderiv_ellipsoid_fluid(deterministic: bool = False):
     geom_fluid: wp.array2d[float],
     M_colind: wp.array[int],
     body_fluid_ellipsoid_adr: wp.array[int],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     M_hinit_i: wp.array[int],
     # Data in:
     xipos_in: wp.array2d[wp.vec3],
@@ -1573,7 +1573,7 @@ def _qderiv_ellipsoid_fluid(deterministic: bool = False):
     if bodyid_i == 0:
       return
 
-    if body_isdofancestor[bodyid, dofiid] == 0:
+    if not body_isdofancestor[bodyid, dofiid]:
       return
 
     wind = opt_wind[worldid % opt_wind.shape[0]]
@@ -1731,7 +1731,7 @@ def _qderiv_box_fluid(deterministic: bool = False):
     dof_bodyid: wp.array[int],
     M_colind: wp.array[int],
     body_fluid_box_adr: wp.array[int],
-    body_isdofancestor: wp.array2d[int],
+    body_isdofancestor: wp.array2d[bool],
     M_hinit_i: wp.array[int],
     # Data in:
     xipos_in: wp.array2d[wp.vec3],
@@ -1753,7 +1753,7 @@ def _qderiv_box_fluid(deterministic: bool = False):
     if bodyid_i == 0:
       return
 
-    if body_isdofancestor[bodyid, dofiid] == 0:
+    if not body_isdofancestor[bodyid, dofiid]:
       return
 
     wind = opt_wind[worldid % opt_wind.shape[0]]
