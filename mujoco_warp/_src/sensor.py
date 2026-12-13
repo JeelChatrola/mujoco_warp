@@ -24,12 +24,15 @@ from mujoco_warp._src import ray
 from mujoco_warp._src import smooth
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
+from mujoco_warp._src.block_cholesky import ctz64
 from mujoco_warp._src.collision_sdf import get_sdf_params
 from mujoco_warp._src.collision_sdf import sdf
 from mujoco_warp._src.island import is_repeated_fixed_support_efc
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
+from mujoco_warp._src.types import RANGEFINDER_TILE_HEIGHT
+from mujoco_warp._src.types import RANGEFINDER_TILE_WIDTH
 from mujoco_warp._src.types import ROD_HINGE_SIZE
 from mujoco_warp._src.types import ConDataField
 from mujoco_warp._src.types import ConeType
@@ -440,6 +443,73 @@ def _rod_pair_energy(
   return energy
 
 
+@wp.func
+def _camera_ray(
+  # Model:
+  cam_projection: wp.array[int],
+  cam_fovy: wp.array2d[float],
+  cam_resolution: wp.array[wp.vec2i],
+  cam_sensorsize: wp.array[wp.vec2],
+  cam_intrinsic: wp.array2d[wp.vec4],
+  sensor_objid: wp.array[int],
+  rangefinder_sensor_adr: wp.array[int],
+  # Data in:
+  cam_xpos_in: wp.array2d[wp.vec3],
+  cam_xmat_in: wp.array2d[wp.mat33],
+  # In:
+  worldid: int,
+  sensorid: int,
+  rfid: int,
+):
+  objid = sensor_objid[sensorid]
+  # camera-attached rangefinder: row-major pixel index within sensor
+  res = cam_resolution[objid]
+  width = float(res[0])
+  height = float(res[1])
+  pixelid = rfid - rangefinder_sensor_adr[sensorid]
+  row = pixelid // res[0]
+  col = pixelid - row * res[0]
+
+  cam_xpos = cam_xpos_in[worldid, objid]
+  cam_xmat = cam_xmat_in[worldid, objid]
+  proj = cam_projection[objid]
+
+  # compute camera intrinsics (focal lengths and principal point in pixels)
+  fx = 0.5 * width
+  fy = 0.5 * height
+  cx = fx
+  cy = fy
+
+  if proj == ProjectionType.PERSPECTIVE:
+    sensorsize = cam_sensorsize[objid]
+    if sensorsize[0] != 0.0 and sensorsize[1] != 0.0:
+      intrinsic = cam_intrinsic[worldid % cam_intrinsic.shape[0], objid]
+      inv_sx = math.safe_div(width, sensorsize[0])
+      inv_sy = math.safe_div(height, sensorsize[1])
+      fx = intrinsic[0] * inv_sx
+      fy = intrinsic[1] * inv_sy
+      cx = intrinsic[2] * inv_sx
+      cy = intrinsic[3] * inv_sy
+    else:
+      fovy = cam_fovy[worldid % cam_fovy.shape[0], objid]
+      fx = math.safe_div(fy, wp.tan(fovy * wp.static(wp.pi / 360.0)))
+      fy = fx
+
+  # normalized pixel ray offsets in camera frame (+x right, +y up, -z forward)
+  dx = math.safe_div(float(col) + 0.5 - cx, fx)
+  dy = -math.safe_div(float(row) + 0.5 - cy, fy)
+
+  # perspective rays fan from camera origin; orthographic rays shift origin across image plane
+  if proj == ProjectionType.PERSPECTIVE:
+    pnt = cam_xpos
+    vec = wp.normalize(cam_xmat @ wp.vec3(dx, dy, -1.0))
+  else:
+    half_extent = 0.5 * cam_fovy[worldid % cam_fovy.shape[0], objid]
+    pnt = cam_xpos + cam_xmat @ wp.vec3(dx * half_extent, dy * half_extent, 0.0)
+    vec = -cam_xmat[:, 2]
+  return pnt, vec
+
+
 @wp.kernel
 def _sensor_rangefinder_init(
   # Model:
@@ -459,94 +529,64 @@ def _sensor_rangefinder_init(
   cam_xmat_in: wp.array2d[wp.mat33],
   # In:
   sensor_compute: wp.array2d[bool],
+  tiles: wp.array[wp.vec4i],
+  sites_only: bool,
   # Out:
   pnt_out: wp.array2d[wp.vec3],
   vec_out: wp.array2d[wp.vec3],
 ):
-  worldid, rfid = wp.tid()
+  worldid, index = wp.tid()
+  rfid = index
+  if sites_only:
+    rfid = tiles[index][0]
   sensorid = sensor_rangefinder_adr[rfid]
   if sensor_compute.shape[0] > 0 and not sensor_compute[worldid, sensorid]:
     return
-  objtype = sensor_objtype[sensorid]
-  objid = sensor_objid[sensorid]
-
-  if objtype == ObjType.SITE:
-    # site-attached rangefinder: single ray from site origin along +z
-    pnt_out[worldid, rfid] = site_xpos_in[worldid, objid]
-    vec_out[worldid, rfid] = math.quat_to_mat(site_xquat_in[worldid, objid])[:, 2]
+  if sensor_objtype[sensorid] == ObjType.SITE:
+    objid = sensor_objid[sensorid]
+    pnt = site_xpos_in[worldid, objid]
+    vec = math.quat_to_mat(site_xquat_in[worldid, objid])[:, 2]
   else:
-    # camera-attached rangefinder: row-major pixel index within sensor
-    res = cam_resolution[objid]
-    width = float(res[0])
-    height = float(res[1])
-    pixelid = rfid - rangefinder_sensor_adr[sensorid]
-    row = pixelid // res[0]
-    col = pixelid - row * res[0]
-
-    cam_xpos = cam_xpos_in[worldid, objid]
-    cam_xmat = cam_xmat_in[worldid, objid]
-    proj = cam_projection[objid]
-
-    # compute camera intrinsics (focal lengths and principal point in pixels)
-    fx = 0.5 * width
-    fy = 0.5 * height
-    cx = fx
-    cy = fy
-
-    if proj == ProjectionType.PERSPECTIVE:
-      sensorsize = cam_sensorsize[objid]
-      if sensorsize[0] != 0.0 and sensorsize[1] != 0.0:
-        intrinsic = cam_intrinsic[worldid % cam_intrinsic.shape[0], objid]
-        inv_sx = math.safe_div(width, sensorsize[0])
-        inv_sy = math.safe_div(height, sensorsize[1])
-        fx = intrinsic[0] * inv_sx
-        fy = intrinsic[1] * inv_sy
-        cx = intrinsic[2] * inv_sx
-        cy = intrinsic[3] * inv_sy
-      else:
-        fovy = cam_fovy[worldid % cam_fovy.shape[0], objid]
-        fx = math.safe_div(fy, wp.tan(fovy * wp.static(wp.pi / 360.0)))
-        fy = fx
-
-    # normalized pixel ray offsets in camera frame (+x right, +y up, -z forward)
-    dx = math.safe_div(float(col) + 0.5 - cx, fx)
-    dy = -math.safe_div(float(row) + 0.5 - cy, fy)
-
-    # perspective rays fan from camera origin; orthographic rays shift origin across image plane
-    if proj == ProjectionType.PERSPECTIVE:
-      pnt_out[worldid, rfid] = cam_xpos
-      vec_out[worldid, rfid] = wp.normalize(cam_xmat @ wp.vec3(dx, dy, -1.0))
-    else:
-      half_extent = 0.5 * cam_fovy[worldid % cam_fovy.shape[0], objid]
-      pnt_out[worldid, rfid] = cam_xpos + cam_xmat @ wp.vec3(dx * half_extent, dy * half_extent, 0.0)
-      vec_out[worldid, rfid] = -cam_xmat[:, 2]
+    pnt, vec = _camera_ray(
+      cam_projection,
+      cam_fovy,
+      cam_resolution,
+      cam_sensorsize,
+      cam_intrinsic,
+      sensor_objid,
+      rangefinder_sensor_adr,
+      cam_xpos_in,
+      cam_xmat_in,
+      worldid,
+      sensorid,
+      rfid,
+    )
+  pnt_out[worldid, index] = pnt
+  vec_out[worldid, index] = vec
 
 
-@wp.kernel
-def _sensor_rangefinder(
+@wp.func
+def _write_rangefinder(
   # Model:
   sensor_objtype: wp.array[int],
   sensor_objid: wp.array[int],
   sensor_intprm: wp.array2d[int],
   sensor_cutoff: wp.array[float],
-  sensor_rangefinder_adr: wp.array[int],
   rangefinder_sensor_adr: wp.array[int],
   # Data in:
   cam_xmat_in: wp.array2d[wp.mat33],
   # In:
-  rangefinder_pnt_in: wp.array2d[wp.vec3],
-  rangefinder_vec_in: wp.array2d[wp.vec3],
-  rangefinder_dist_in: wp.array2d[float],
-  rangefinder_normal_in: wp.array2d[wp.vec3],
-  sensor_compute: wp.array2d[bool],
+  worldid: int,
+  sensorid: int,
+  rfid: int,
+  pnt: wp.vec3,
+  vec: wp.vec3,
+  dist: float,
+  hit_normal: wp.vec3,
   out_adr: wp.array2d[int],
   # Data out:
   sensordata_out: wp.array2d[float],
 ):
-  worldid, rfid = wp.tid()
-  sensorid = sensor_rangefinder_adr[rfid]
-  if sensor_compute.shape[0] > 0 and not sensor_compute[worldid, sensorid]:
-    return
   sensor_adr = out_adr[worldid % out_adr.shape[0]]
   dataspec = sensor_intprm[sensorid, 0]
   pixelid = rfid - rangefinder_sensor_adr[sensorid]
@@ -572,14 +612,13 @@ def _sensor_rangefinder(
   ptr = adr
   out = sensordata_out[worldid]
 
-  dist = rangefinder_dist_in[worldid, rfid]
   hit = dist >= 0.0
   is_camera = sensor_objtype[sensorid] == ObjType.CAMERA
   need_dir = has_dir or has_point or (has_depth and is_camera)
 
-  # load ray direction and origin only when required by requested fields
-  direction = rangefinder_vec_in[worldid, rfid] if (hit and need_dir) else wp.vec3(0.0)
-  origin = rangefinder_pnt_in[worldid, rfid] if (has_origin or (hit and has_point)) else wp.vec3(0.0)
+  # A miss has zero direction, point and normal. The origin is always available.
+  direction = vec if (hit and need_dir) else wp.vec3(0.0)
+  origin = pnt if (has_origin or (hit and has_point)) else wp.vec3(0.0)
   point = origin + direction * dist if (hit and has_point) else wp.vec3(0.0)
 
   cutoff = sensor_cutoff[sensorid]
@@ -608,7 +647,7 @@ def _sensor_rangefinder(
     ptr += 3
 
   if has_normal:
-    normal = rangefinder_normal_in[worldid, rfid] if hit else wp.vec3(0.0)
+    normal = hit_normal if hit else wp.vec3(0.0)
     out[ptr + 0] = _clamp_real(normal[0], cutoff)
     out[ptr + 1] = _clamp_real(normal[1], cutoff)
     out[ptr + 2] = _clamp_real(normal[2], cutoff)
@@ -624,6 +663,222 @@ def _sensor_rangefinder(
     else:
       depth = dist
     out[ptr] = _clamp_real(depth, cutoff)
+
+
+@wp.kernel
+def _sensor_rangefinder(
+  # Model:
+  sensor_objtype: wp.array[int],
+  sensor_objid: wp.array[int],
+  sensor_intprm: wp.array2d[int],
+  sensor_cutoff: wp.array[float],
+  sensor_rangefinder_adr: wp.array[int],
+  rangefinder_sensor_adr: wp.array[int],
+  # Data in:
+  cam_xmat_in: wp.array2d[wp.mat33],
+  # In:
+  rangefinder_pnt_in: wp.array2d[wp.vec3],
+  rangefinder_vec_in: wp.array2d[wp.vec3],
+  rangefinder_dist_in: wp.array2d[float],
+  rangefinder_normal_in: wp.array2d[wp.vec3],
+  sensor_compute: wp.array2d[bool],
+  out_adr: wp.array2d[int],
+  # Data out:
+  sensordata_out: wp.array2d[float],
+):
+  worldid, rfid = wp.tid()
+  sensorid = sensor_rangefinder_adr[rfid]
+  if sensor_compute.shape[0] > 0 and not sensor_compute[worldid, sensorid]:
+    return
+  _write_rangefinder(
+    sensor_objtype,
+    sensor_objid,
+    sensor_intprm,
+    sensor_cutoff,
+    rangefinder_sensor_adr,
+    cam_xmat_in,
+    worldid,
+    sensorid,
+    rfid,
+    rangefinder_pnt_in[worldid, rfid],
+    rangefinder_vec_in[worldid, rfid],
+    rangefinder_dist_in[worldid, rfid],
+    rangefinder_normal_in[worldid, rfid],
+    out_adr,
+    sensordata_out,
+  )
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _camera_rays(
+  # Model:
+  ngeom: int,
+  nmeshface: int,
+  body_weldid: wp.array[int],
+  geom_type: wp.array[int],
+  geom_bodyid: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_matid: wp.array2d[int],
+  geom_group: wp.array[int],
+  geom_size: wp.array2d[wp.vec3],
+  geom_rgba: wp.array2d[wp.vec4],
+  cam_projection: wp.array[int],
+  cam_fovy: wp.array2d[float],
+  cam_resolution: wp.array[wp.vec2i],
+  cam_sensorsize: wp.array[wp.vec2],
+  cam_intrinsic: wp.array2d[wp.vec4],
+  mesh_vertadr: wp.array[int],
+  mesh_faceadr: wp.array[int],
+  mesh_vert: wp.array[wp.vec3],
+  mesh_face: wp.array[wp.vec3i],
+  hfield_size: wp.array[wp.vec4],
+  hfield_nrow: wp.array[int],
+  hfield_ncol: wp.array[int],
+  hfield_adr: wp.array[int],
+  hfield_data: wp.array[float],
+  mat_rgba: wp.array2d[wp.vec4],
+  sensor_objtype: wp.array[int],
+  sensor_objid: wp.array[int],
+  sensor_intprm: wp.array2d[int],
+  sensor_cutoff: wp.array[float],
+  sensor_rangefinder_adr: wp.array[int],
+  rangefinder_sensor_adr: wp.array[int],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  cam_xpos_in: wp.array2d[wp.vec3],
+  cam_xmat_in: wp.array2d[wp.mat33],
+  # In:
+  site_pnt_in: wp.array2d[wp.vec3],
+  site_vec_in: wp.array2d[wp.vec3],
+  tiles: wp.array[wp.vec4i],
+  bodyexclude: wp.array[int],
+  sensor_compute: wp.array2d[bool],
+  out_adr: wp.array2d[int],
+  # Data out:
+  sensordata_out: wp.array2d[float],
+):
+  worldid, tileid, lane = wp.tid()
+  tile = tiles[tileid]
+  first = tile[0]
+  sensorid = sensor_rangefinder_adr[first]
+  if sensor_compute.shape[0] > 0 and not sensor_compute[worldid, sensorid]:
+    return
+
+  x = lane % RANGEFINDER_TILE_WIDTH
+  y = lane // RANGEFINDER_TILE_WIDTH
+  active = x < tile[2] and y < tile[3]
+  rayid = wp.where(active, first + y * tile[1] + x, first)
+  if sensor_objtype[sensorid] == ObjType.SITE:
+    ray_origin = site_pnt_in[worldid, tileid]
+    ray_dir = site_vec_in[worldid, tileid]
+  else:
+    ray_origin, ray_dir = _camera_ray(
+      cam_projection,
+      cam_fovy,
+      cam_resolution,
+      cam_sensorsize,
+      cam_intrinsic,
+      sensor_objid,
+      rangefinder_sensor_adr,
+      cam_xpos_in,
+      cam_xmat_in,
+      worldid,
+      sensorid,
+      rayid,
+    )
+
+  # Bound the actual rays, including clipped tiles, off-center intrinsics and rotated cameras.
+  last = (tile[3] - 1) * RANGEFINDER_TILE_WIDTH + tile[2] - 1
+  origins = wp.tile(ray_origin, preserve_type=True)
+  directions = wp.tile(ray_dir, preserve_type=True)
+  origin = 0.5 * (wp.tile_extract(origins, 0) + wp.tile_extract(origins, last))
+  axis = wp.normalize(wp.tile_extract(directions, 0) + wp.tile_extract(directions, last))
+  delta = ray_origin - origin
+  diff = ray_dir - axis
+  radius = wp.sqrt(wp.tile_max(wp.tile(wp.dot(delta, delta)))[0])
+  spread = wp.sqrt(wp.tile_max(wp.tile(wp.dot(diff, diff)))[0])
+
+  min_dist = float(MJ_MAXVAL)
+  min_normal = wp.vec3()
+  for start in range(0, ngeom, wp.static(RANGEFINDER_TILE_WIDTH * RANGEFINDER_TILE_HEIGHT)):
+    g = start + lane
+    flag = wp.uint32(0)
+    if g < ngeom:
+      kind = geom_type[g]
+      # The scaled ellipsoid quadratic can admit hits beyond its geometric bound for thin axes.
+      visible = kind == GeomType.PLANE or kind == GeomType.HFIELD or kind == GeomType.ELLIPSOID
+      if not visible:
+        size = geom_size[worldid % geom_size.shape[0], g]
+        bound = wp.length(size)
+        if kind == GeomType.CAPSULE:
+          bound = size[0] + size[1]
+        center = geom_xpos_in[worldid, g] - origin
+        closest = center - wp.max(0.0, wp.dot(center, axis)) * axis
+        # A hit at parameter t deviates by at most radius + t * spread.
+        far = wp.length(center) + radius + bound
+        reach = bound + radius + far * (spread + 0.002)
+        visible = wp.dot(closest, closest) <= reach * reach
+      if visible:
+        flag = wp.uint32(1) << wp.uint32(lane)
+
+    # One bit per geom. All pixels visit the survivors in geom order, preserving ties.
+    bits = wp.tile_sum(wp.tile(flag))[0]
+    while bits != wp.uint32(0):
+      geomid = start + ctz64(wp.uint64(bits))
+      bits = bits & (bits - wp.uint32(1))
+      dist, normal = ray._ray_geom_mesh(
+        nmeshface,
+        body_weldid,
+        geom_type,
+        geom_bodyid,
+        geom_dataid,
+        geom_matid,
+        geom_group,
+        geom_size,
+        geom_rgba,
+        mesh_vertadr,
+        mesh_faceadr,
+        mesh_vert,
+        mesh_face,
+        hfield_size,
+        hfield_nrow,
+        hfield_ncol,
+        hfield_adr,
+        hfield_data,
+        mat_rgba,
+        geom_xpos_in,
+        geom_xquat_in,
+        worldid,
+        ray_origin,
+        ray_dir,
+        vec6(MJ_MAXVAL),
+        True,
+        bodyexclude[rayid],
+        geomid,
+      )
+      if dist >= 0.0 and dist < min_dist:
+        min_dist = dist
+        min_normal = normal
+
+  if active:
+    _write_rangefinder(
+      sensor_objtype,
+      sensor_objid,
+      sensor_intprm,
+      sensor_cutoff,
+      rangefinder_sensor_adr,
+      cam_xmat_in,
+      worldid,
+      sensorid,
+      rayid,
+      ray_origin,
+      ray_dir,
+      wp.where(min_dist < MJ_MAXVAL, min_dist, -1.0),
+      min_normal,
+      out_adr,
+      sensordata_out,
+    )
 
 
 @wp.func
@@ -1206,51 +1461,108 @@ def _compute_sensor_pos(
 ):
   # rangefinder
   if m.nrangefinder > 0 and (type_mask & (1 << int(SensorType.RANGEFINDER))):
-    rangefinder_pnt = wp.empty((d.nworld, m.nrangefinder), dtype=wp.vec3)
-    rangefinder_vec = wp.empty((d.nworld, m.nrangefinder), dtype=wp.vec3)
-    rangefinder_dist = wp.empty((d.nworld, m.nrangefinder), dtype=float)
-    rangefinder_normal = wp.empty((d.nworld, m.nrangefinder), dtype=wp.vec3)
+    tiled = m.rangefinder_tiles.shape[0] > 0 and d.sensordata.device.is_cuda
+    # Keep site rotation rounding in the original kernel. Tiled camera rays need no scratch.
+    ninit = m.nrangefinder_site if tiled else m.nrangefinder
+    rangefinder_pnt = wp.empty((d.nworld, ninit), dtype=wp.vec3)
+    rangefinder_vec = wp.empty((d.nworld, ninit), dtype=wp.vec3)
+    if not tiled:
+      rangefinder_dist = wp.empty((d.nworld, m.nrangefinder), dtype=float)
+      rangefinder_normal = wp.empty((d.nworld, m.nrangefinder), dtype=wp.vec3)
+      rangefinder_geomid = wp.empty((d.nworld, m.nrangefinder), dtype=int)
 
     def _run_rangefinder():
-      wp.launch(
-        _sensor_rangefinder_init,
-        dim=(d.nworld, m.nrangefinder),
-        inputs=[
-          m.cam_projection,
-          m.cam_fovy,
-          m.cam_resolution,
-          m.cam_sensorsize,
-          m.cam_intrinsic,
-          m.sensor_objtype,
-          m.sensor_objid,
-          m.sensor_rangefinder_adr,
-          m.rangefinder_sensor_adr,
-          d.site_xpos,
-          d.site_xquat,
-          d.cam_xpos,
-          d.cam_xmat,
-          sensor_compute,
-        ],
-        outputs=[rangefinder_pnt, rangefinder_vec],
-      )
-      if m.rangefinder_tiles.shape[0] and rangefinder_pnt.device.is_cuda:
-        ray.camera_rays(m, d, rangefinder_pnt, rangefinder_vec, sensor_compute, rangefinder_dist, rangefinder_normal)
-      else:
-        rangefinder_geomid = wp.empty((d.nworld, m.nrangefinder), dtype=int)
-        ray.rays(
-          m,
-          d,
-          rangefinder_pnt,
-          rangefinder_vec,
-          vec6(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL),
-          True,
-          m.sensor_rangefinder_bodyid,
-          rangefinder_dist,
-          rangefinder_geomid,
-          rangefinder_normal,
-          mask=sensor_compute if sensor_compute.shape[0] > 0 else None,
-          mask_id=m.sensor_rangefinder_adr if sensor_compute.shape[0] > 0 else None,
+      if ninit:
+        wp.launch(
+          _sensor_rangefinder_init,
+          dim=(d.nworld, ninit),
+          inputs=[
+            m.cam_projection,
+            m.cam_fovy,
+            m.cam_resolution,
+            m.cam_sensorsize,
+            m.cam_intrinsic,
+            m.sensor_objtype,
+            m.sensor_objid,
+            m.sensor_rangefinder_adr,
+            m.rangefinder_sensor_adr,
+            d.site_xpos,
+            d.site_xquat,
+            d.cam_xpos,
+            d.cam_xmat,
+            sensor_compute,
+            m.rangefinder_tiles,
+            tiled,
+          ],
+          outputs=[rangefinder_pnt, rangefinder_vec],
         )
+
+      if tiled:
+        wp.launch_tiled(
+          _camera_rays,
+          dim=(d.nworld, m.rangefinder_tiles.shape[0]),
+          inputs=[
+            m.ngeom,
+            m.nmeshface,
+            m.body_weldid,
+            m.geom_type,
+            m.geom_bodyid,
+            m.geom_dataid,
+            m.geom_matid,
+            m.geom_group,
+            m.geom_size,
+            m.geom_rgba,
+            m.cam_projection,
+            m.cam_fovy,
+            m.cam_resolution,
+            m.cam_sensorsize,
+            m.cam_intrinsic,
+            m.mesh_vertadr,
+            m.mesh_faceadr,
+            m.mesh_vert,
+            m.mesh_face,
+            m.hfield_size,
+            m.hfield_nrow,
+            m.hfield_ncol,
+            m.hfield_adr,
+            m.hfield_data,
+            m.mat_rgba,
+            m.sensor_objtype,
+            m.sensor_objid,
+            m.sensor_intprm,
+            m.sensor_cutoff,
+            m.sensor_rangefinder_adr,
+            m.rangefinder_sensor_adr,
+            d.geom_xpos,
+            d.geom_xquat,
+            d.cam_xpos,
+            d.cam_xmat,
+            rangefinder_pnt,
+            rangefinder_vec,
+            m.rangefinder_tiles,
+            m.sensor_rangefinder_bodyid,
+            sensor_compute,
+            out_adr,
+          ],
+          outputs=[sensordata_out],
+          block_dim=RANGEFINDER_TILE_WIDTH * RANGEFINDER_TILE_HEIGHT,
+        )
+        return
+
+      ray.rays(
+        m,
+        d,
+        rangefinder_pnt,
+        rangefinder_vec,
+        vec6(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL),
+        True,
+        m.sensor_rangefinder_bodyid,
+        rangefinder_dist,
+        rangefinder_geomid,
+        rangefinder_normal,
+        mask=sensor_compute if sensor_compute.shape[0] > 0 else None,
+        mask_id=m.sensor_rangefinder_adr if sensor_compute.shape[0] > 0 else None,
+      )
       wp.launch(
         _sensor_rangefinder,
         dim=(d.nworld, m.nrangefinder),

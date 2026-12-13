@@ -399,7 +399,7 @@ class SensorTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_camera_tiles(self, nworld):
-    """Compare partial tiles, multiple projections, mixed sites and scheduled rays with a full scan."""
+    """Compare partial tiles, projections, mixed sites and scheduled rays with a full scan."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -441,7 +441,6 @@ class SensorTest(parameterized.TestCase):
       m.rangefinder_tiles = tiles
       mjw.step(m, d)
       _assert_eq(d.sensordata.numpy(), ref.sensordata.numpy(), "tiled rangefinders")
-
 
   @parameterized.parameters(1, 2)
   def test_rangefinder_camera(self, nworld):

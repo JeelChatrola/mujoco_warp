@@ -1814,6 +1814,7 @@ class Model:
     nsensortaxel: number of taxels in all tactile sensors
     ntactileweld: number of unique weld bodies with tactile sensors
     nrangefinder: number of rangefinder rays
+    nrangefinder_site: number of site-attached rangefinder rays
     nmaxcondim: maximum condim across geoms, pairs, and flexes
     nmaxpyramid: maximum number of pyramid directions
     nflexintcell: total interp cells (non-strain) for passive forces
@@ -2477,6 +2478,7 @@ class Model:
   nsensortaxel: int
   ntactileweld: int
   nrangefinder: int
+  nrangefinder_site: int
   nmaxcondim: int
   nmaxpyramid: int
   nflexintcell: int
