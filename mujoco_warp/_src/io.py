@@ -1408,11 +1408,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.jnt_limited_slide_hinge_adr = np.nonzero(jnt_limited_slide_hinge)[0]
   m.jnt_limited_ball_adr = np.nonzero(mjm.jnt_limited & (mjm.jnt_type == mujoco.mjtJoint.mjJNT_BALL))[0]
 
-  # precompute body_isdofancestor: which DOFs affect each body
-  # TODO: Investigate alternative approach such as bitmap
-  body_isdofancestor = np.zeros((mjm.nbody, m.nv_pad), dtype=np.int32)
-  body_isdofancestor[:, : mjm.nv] = _body_isdofancestor(mjm)
-  m.body_isdofancestor = body_isdofancestor
+  # Bodies are in depth-first order. Each DOF moves one contiguous subtree.
+  first = mjm.dof_bodyid
+  m.dof_subtree = np.column_stack((first, first + m.body_subtreenum[first])).astype(np.int32)
 
   # precalculated geom pairs
   geom1, geom2, nxn_pairid_contact = _nxn_pairid_contact(mjm)
@@ -1600,7 +1598,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
           for lk in range(order_abs + 1)
         ]
 
-      active_dof_mask = np.any(body_isdofancestor[node_bodies, :] != 0, axis=0)
+      # A DOF affects this cell if any node lies in its half-open subtree interval.
+      bounds = np.searchsorted(np.sort(node_bodies), m.dof_subtree)
+      active_dof_mask = bounds[:, 0] != bounds[:, 1]
       sorted_dofs = np.nonzero(active_dof_mask)[0].tolist()
       flexstrain_J_rownnz.append(len(sorted_dofs))
       flexstrain_J_colind.extend(sorted_dofs)
@@ -3072,22 +3072,6 @@ def _calculate_efm_con_max_dof(mjm: mujoco.MjModel) -> int:
     max_other = max([0] + flex_nnz + geom_nnz)
     max_dof = max_passive + max_other
   return int(min(max(max_dof, 1), max(mjm.nv, 1)))
-
-
-def _body_isdofancestor(mjm: mujoco.MjModel) -> np.ndarray:
-  """Returns which dofs move each body (nbody, nv)."""
-  body_isdofancestor = np.zeros((mjm.nbody, mjm.nv), dtype=np.int32)
-  for bodyid in range(mjm.nbody):
-    b = bodyid
-    while b > 0 and mjm.body_dofnum[b] == 0:
-      b = mjm.body_parentid[b]
-    if mjm.body_dofnum[b] == 0:
-      continue
-    dofid = mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1
-    while dofid >= 0:
-      body_isdofancestor[bodyid, dofid] = 1
-      dofid = mjm.dof_parentid[dofid]
-  return body_isdofancestor
 
 
 def _nxn_pairid_contact(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

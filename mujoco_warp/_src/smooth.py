@@ -625,7 +625,7 @@ def _flex_edges(
   flexedge_J_rownnz: wp.array[int],
   flexedge_J_rowadr: wp.array[int],
   flexedge_J_colind: wp.array[int],
-  body_isdofancestor: wp.array2d[int],
+  dof_subtree: wp.array[wp.vec2i],
   flex_edgeflexid: wp.array[int],
   # Data in:
   qvel_in: wp.array2d[float],
@@ -682,8 +682,8 @@ def _flex_edges(
       a1 = db == b1
       a2 = db == b2
     else:
-      a1 = body_isdofancestor[b1, dofid] != 0
-      a2 = body_isdofancestor[b2, dofid] != 0
+      a1 = support.moves_body(dof_subtree[dofid], b1)
+      a2 = support.moves_body(dof_subtree[dofid], b2)
     J_val = float(0.0)
     if a1:
       J_val -= wp.dot(cdof_lin + wp.cross(cdof_ang, offset1), edge)
@@ -1138,7 +1138,7 @@ def flex(m: Model, d: Data):
       m.flexedge_J_rownnz,
       m.flexedge_J_rowadr,
       m.flexedge_J_colind,
-      m.body_isdofancestor,
+      m.dof_subtree,
       m.flex_edgeflexid,
       d.qvel,
       d.subtree_com,
@@ -3681,7 +3681,7 @@ def _transmission(deterministic: bool = False):
     actuator_trnid: wp.array[wp.vec2i],
     actuator_cranklength: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
-    body_isdofancestor: wp.array2d[int],
+    dof_subtree: wp.array[wp.vec2i],
     # Data in:
     qpos_in: wp.array2d[float],
     site_xpos_in: wp.array2d[wp.vec3],
@@ -3842,7 +3842,7 @@ def _transmission(deterministic: bool = False):
           body_parentid,
           body_rootid,
           dof_bodyid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           site_xpos_idslider,
@@ -3856,7 +3856,7 @@ def _transmission(deterministic: bool = False):
           body_parentid,
           body_rootid,
           dof_bodyid,
-          body_isdofancestor,
+          dof_subtree,
           subtree_com_in,
           cdof_in,
           site_xpos_id,
@@ -3950,7 +3950,7 @@ def _transmission(deterministic: bool = False):
             body_parentid,
             body_rootid,
             dof_bodyid,
-            body_isdofancestor,
+            dof_subtree,
             subtree_com_in,
             cdof_in,
             site_xpos_in[worldid, siteid],
@@ -4057,7 +4057,7 @@ def _transmission(deterministic: bool = False):
             body_parentid,
             body_rootid,
             dof_bodyid,
-            body_isdofancestor,
+            dof_subtree,
             subtree_com_in,
             cdof_in,
             site_xpos,
@@ -4069,7 +4069,7 @@ def _transmission(deterministic: bool = False):
             body_parentid,
             body_rootid,
             dof_bodyid,
-            body_isdofancestor,
+            dof_subtree,
             subtree_com_in,
             cdof_in,
             ref_xpos,
@@ -4120,7 +4120,7 @@ def _transmission_body_moment(
     dof_bodyid: wp.array[int],
     geom_bodyid: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
-    body_isdofancestor: wp.array2d[int],
+    dof_subtree: wp.array[wp.vec2i],
     actuator_trntype_body_adr: wp.array[int],
     # Data in:
     subtree_com_in: wp.array2d[wp.vec3],
@@ -4249,10 +4249,10 @@ def _transmission_body_moment(
         colind = dofid
 
       jacp1, _ = support.jac_dof(
-        body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, contact_pos, b1, colind, worldid
+        body_parentid, body_rootid, dof_bodyid, dof_subtree, subtree_com_in, cdof_in, contact_pos, b1, colind, worldid
       )
       jacp2, _ = support.jac_dof(
-        body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, contact_pos, b2, colind, worldid
+        body_parentid, body_rootid, dof_bodyid, dof_subtree, subtree_com_in, cdof_in, contact_pos, b2, colind, worldid
       )
 
       jacdif = jacp2 - jacp1
@@ -4317,7 +4317,7 @@ def transmission(m: Model, d: Data):
       m.actuator_trnid,
       m.actuator_cranklength,
       m.actuator_gear,
-      m.body_isdofancestor,
+      m.dof_subtree,
       d.qpos,
       d.site_xpos,
       d.site_xquat,
@@ -4351,7 +4351,7 @@ def transmission(m: Model, d: Data):
         m.dof_bodyid,
         m.geom_bodyid,
         m.actuator_trnid,
-        m.body_isdofancestor,
+        m.dof_subtree,
         m.actuator_trntype_body_adr,
         d.subtree_com,
         d.cdof,
