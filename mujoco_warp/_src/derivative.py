@@ -7563,13 +7563,8 @@ def eff_solve(
       )
     return
 
-  solve_ld_scratch = (
-    wp.empty((d.nworld, m.nv), dtype=float)
-    if (m.opt.deterministic & DeterminismType.ATOMICS) and d.qHLD.shape[1] > m.qLD_block_total
-    else None
-  )
   if m.efm_prec_exact and not has_ext_efm_con and skip is None and m.opt.iterations > 0:
-    eff_prec(m, d, qacc, rhs, x_scratch=solve_ld_scratch)
+    eff_prec(m, d, qacc, rhs)
     return
 
   if efm_r is None:
@@ -7589,7 +7584,7 @@ def eff_solve(
   efm_con, flex_scratch = eff_mul_m_scratch(m, d, efm_con=efm_con)
   chol_scratch = wp.empty((d.nworld, 3 * m.nefmdof), dtype=float) if m.efm_chol_active else None
 
-  eff_prec(m, d, efm_z, rhs, x_scratch=solve_ld_scratch, skip=skip, chol_scratch=chol_scratch)
+  eff_prec(m, d, efm_z, rhs, skip=skip, chol_scratch=chol_scratch)
   check_skip = skip is not None
   skip_arr = skip if check_skip else efm_done
   wp.launch_tiled(
@@ -7648,7 +7643,6 @@ def eff_solve(
       d,
       efm_z,
       efm_r,
-      x_scratch=solve_ld_scratch,
       skip=efm_done,
       chol_scratch=chol_scratch,
     )
