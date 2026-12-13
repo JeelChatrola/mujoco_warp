@@ -3830,6 +3830,9 @@ def _flex_threads(d: Data) -> int:
 
 def _flex_grid(nthread: int) -> tuple[int, int]:
   """Returns block_dim and max_blocks of a launch of nthread threads."""
+  if not nthread:
+    # Zero selects Warp's default block size, including on versions that reject None.
+    return 0, 0
   block_dim = min(_GRID_BLOCK_DIM, nthread)
   return block_dim, nthread // block_dim
 
@@ -4211,7 +4214,7 @@ def _detect_elem_geom_candidates(
     )
 
   enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
-  block_dim, max_blocks = _flex_grid(ws.nthread) if ws.nthread else (None, 0)
+  block_dim, max_blocks = _flex_grid(ws.nthread)
   wp.launch(
     _flex_narrowphase_elem_detect(
       int(m.opt.warn_overflow),
@@ -4360,7 +4363,7 @@ def _run_flex_narrowphase(
   """Executes narrowphase collision detection for element pairs."""
   epa_iterations = m.opt.ccd_iterations
   nthread = ws.nthread or d.naconmax
-  block_dim, max_blocks = _flex_grid(ws.nthread) if ws.nthread else (None, 0)
+  block_dim, max_blocks = _flex_grid(ws.nthread)
   wp.launch(
     _flex_narrowphase(int(m.opt.warn_overflow), ws.nthread > 0),
     dim=d.naconmax,
