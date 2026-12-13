@@ -49,6 +49,54 @@ _KINEMATICS_LANES_GROUP = 32
 _MUJOCO_4_1_1 = util_pkg.check_version("mujoco>=4.1.1.dev0")
 
 
+# Below this many scalars a direct upload is cheaper than a second allocation and device copy.
+_DIRECT_UPLOAD_MAX = 8192
+
+
+def _copy_worlds(dst: wp.array, data: np.ndarray):
+  """Copy one world into every row of an allocated batch."""
+  if not dst.size:
+    return
+  if dst.device.is_cpu:
+    view = dst.numpy()
+    view[...] = np.asarray(data, dtype=view.dtype).reshape(view.shape[1:])
+    return
+
+  # Only the input view has a zero stride. The output worlds own distinct, writable rows.
+  src = wp.array(data, shape=(1, *dst.shape[1:]), dtype=dst.dtype, device=dst.device)
+  repeated = wp.array(ptr=src.ptr, shape=dst.shape, strides=(0, *src.strides[1:]), dtype=src.dtype, device=src.device)
+  wp.copy(dst, repeated)
+
+
+def _repeat_world(data: np.ndarray, shape: tuple[int, ...], dtype) -> wp.array:
+  """Upload one world and replicate on the target device."""
+  if shape[0] == 1:
+    return wp.array(data, shape=shape, dtype=dtype)
+  if data.size * shape[0] <= _DIRECT_UPLOAD_MAX and wp.get_device().is_cuda:
+    batch = np.broadcast_to(data, (shape[0], *data.shape)).copy()
+    return wp.array(batch, shape=shape, dtype=dtype)
+  dst = wp.empty(shape, dtype=dtype)
+  _copy_worlds(dst, data)
+  return dst
+
+
+def _contact_array(data: np.ndarray, nworld: int, shape: tuple[int, ...], dtype, fill: int = 0) -> wp.array:
+  """Pack contacts world by world, with padding only after the last world."""
+  ncon = data.shape[0]
+  size = nworld * ncon
+  batch_shape = (nworld, ncon, *shape[1:])
+  if size and size == shape[0]:
+    return _repeat_world(data, batch_shape, dtype).reshape(shape)
+  if size and shape[0] * (data.size // ncon) <= _DIRECT_UPLOAD_MAX and wp.get_device().is_cuda:
+    padded = np.full((shape[0], *data.shape[1:]), fill, dtype=data.dtype)
+    padded[:size].reshape((nworld, *data.shape))[:] = data
+    return wp.array(padded, shape=shape, dtype=dtype)
+  dst = wp.full(shape, fill, dtype=dtype) if fill else wp.zeros(shape, dtype=dtype)
+  if size:
+    _copy_worlds(dst[:size].reshape(batch_shape), data)
+  return dst
+
+
 def _create_array(data: Any, spec, sizes: dict[str, int], batch_size: int = 1) -> wp.array | None:
   """Creates a warp array and populates it with data.
 
@@ -72,13 +120,13 @@ def _create_array(data: Any, spec, sizes: dict[str, int], batch_size: int = 1) -
   if data is None:
     array = wp.zeros(shape, dtype=spec.dtype)
   else:
-    data = np.array(data)
+    data = np.asarray(data)
     if is_batched and shape[0] != 1:
       target_shape = shape + getattr(spec.dtype, "_shape_", ())
       if data.shape != target_shape:
         tail_shape = target_shape[1:]
         if data.size == np.prod(tail_shape):
-          data = data.reshape(tail_shape)
+          return _repeat_world(data, shape, spec.dtype)
         data = np.broadcast_to(data, target_shape).copy()
     array = wp.array(data, dtype=spec.dtype, shape=shape)
 
@@ -94,9 +142,18 @@ def _create_constraint(
 ) -> types.Constraint:
   """Construct a types.Constraint with standard and island local fields allocated properly."""
   efc_kwargs = {"J_rownnz": None, "J_rowadr": None, "J_colind": None, "J": None}
-  sparse = is_sparse(mjm)
-  # The JTDAJ block list is only consumed by the sparse Newton Hessian assembly (JTDACJ_sparse).
-  jtdaj_active = sparse and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
+
+  # put_data skips make_constraint, so populate the sparse Newton block list from the host rows.
+  if mjd is not None and is_sparse(mjm) and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
+    jtdaj_adr, jtdaj_nrow = _jtdaj_groups(mjm, mjd)
+    nblock = jtdaj_adr.shape[0]
+    adr_row = np.zeros(njmax, dtype=np.int32)
+    nrow_row = np.zeros(njmax, dtype=np.int32)
+    adr_row[:nblock] = jtdaj_adr
+    nrow_row[:nblock] = jtdaj_nrow
+    efc_kwargs["jtdaj_adr"] = _repeat_world(adr_row, (nworld, njmax), int)
+    efc_kwargs["jtdaj_nrow"] = _repeat_world(nrow_row, (nworld, njmax), int)
+    efc_kwargs["jtdaj_nblock"] = wp.full((nworld,), nblock, dtype=int)
 
   efc_D_src = mjd.efc_D if mjd is not None else None
   efc_aref_src = mjd.efc_aref if mjd is not None else None
@@ -114,24 +171,18 @@ def _create_constraint(
       efc_aref_src = mjd_tmp.efc_aref
 
   for f in dataclasses.fields(types.Constraint):
-    if f.name in ("jtdaj_adr", "jtdaj_nrow"):
-      efc_kwargs[f.name] = wp.empty((nworld, njmax if jtdaj_active else 0), dtype=int)
-    elif f.name == "jtdaj_nblock":
-      efc_kwargs[f.name] = wp.empty((nworld,), dtype=int)
-    else:
-      if f.name in efc_kwargs:
-        continue
-
-    if mjd is not None:
+    if f.name in efc_kwargs:
+      continue
+    if mjd is not None and f.name in ("D", "aref", "type", "id", "pos", "margin", "vel", "frictionloss", "force", "island"):
       shape = tuple(sizes[dim] if isinstance(dim, str) else dim for dim in f.type.shape)
-      val = np.full(shape, -1 if f.name == "island" else 0, dtype=wp.dtype_to_numpy(f.type.dtype))
+      val = np.full(shape[1:], -1 if f.name == "island" else 0, dtype=wp.dtype_to_numpy(f.type.dtype))
       if f.name == "D":
-        val[:, : mjd.nefc] = np.tile(efc_D_src, (nworld, 1))
+        val[: mjd.nefc] = efc_D_src
       elif f.name == "aref":
-        val[:, : mjd.nefc] = np.tile(efc_aref_src, (nworld, 1))
-      elif f.name in ("type", "id", "pos", "margin", "vel", "frictionloss", "force", "island"):
-        val[:, : mjd.nefc] = np.tile(getattr(mjd, "efc_" + f.name), (nworld, 1))
-      efc_kwargs[f.name] = wp.array(val, dtype=f.type.dtype)
+        val[: mjd.nefc] = efc_aref_src
+      else:
+        val[: mjd.nefc] = getattr(mjd, "efc_" + f.name)
+      efc_kwargs[f.name] = _repeat_world(val, shape, f.type.dtype)
     else:
       efc_kwargs[f.name] = _create_array(None, f.type, sizes)
 
@@ -3436,13 +3487,14 @@ def _allocate_island_arrays(
   nidof = int(mjd.nidof)
   nefc = int(mjd.nefc)
 
-  d.nisland = wp.array(np.full(nworld, nisland, dtype=np.int32), dtype=int)
-  d.nidof = wp.array(np.full(nworld, nidof, dtype=np.int32), dtype=int)
-
-  tree_island = np.tile(mjd.tree_island[:ntree], (nworld, 1)) if nisland > 0 else np.full((nworld, ntree), -1, dtype=np.int32)
-  d.tree_island = wp.array(tree_island, dtype=int)
-  dof_island = np.tile(mjd.dof_island[:nv], (nworld, 1)) if nisland > 0 else np.full((nworld, nv), -1, dtype=np.int32)
-  d.dof_island = wp.array(dof_island, dtype=int)
+  d.nisland = wp.full((nworld,), nisland, dtype=int)
+  d.nidof = wp.full((nworld,), nidof, dtype=int)
+  if nisland:
+    d.tree_island = _repeat_world(mjd.tree_island[:ntree], (nworld, ntree), int)
+    d.dof_island = _repeat_world(mjd.dof_island[:nv], (nworld, nv), int)
+  else:
+    d.tree_island = wp.full((nworld, ntree), -1, dtype=int)
+    d.dof_island = wp.full((nworld, nv), -1, dtype=int)
 
   # Island arrays sized by ntree
   for name in (
@@ -3454,41 +3506,38 @@ def _allocate_island_arrays(
     "island_nf",
     "island_iefcadr",
   ):
-    arr = np.zeros((nworld, ntree), dtype=np.int32)
+    arr = np.zeros(ntree, dtype=np.int32)
     if nisland > 0:
-      arr[:, :nisland] = getattr(mjd, name)[:nisland]
-    setattr(d, name, wp.array(arr, dtype=int))
+      arr[:nisland] = getattr(mjd, name)[:nisland]
+    setattr(d, name, _repeat_world(arr, (nworld, ntree), int))
 
   # DOF mapping arrays sized by nv
   if nisland > 0:
-    map_dof2idof = np.tile(mjd.map_dof2idof[:nv], (nworld, 1))
-    map_idof2dof = np.tile(mjd.map_idof2dof[:nv], (nworld, 1))
+    d.map_dof2idof = _repeat_world(mjd.map_dof2idof[:nv], (nworld, nv), int)
+    d.map_idof2dof = _repeat_world(mjd.map_idof2dof[:nv], (nworld, nv), int)
   else:
-    map_dof2idof = np.zeros((nworld, nv), dtype=np.int32)
-    map_idof2dof = np.zeros((nworld, nv), dtype=np.int32)
-  dof_islandid = np.full((nworld, nv), -1, dtype=np.int32)
+    d.map_dof2idof = wp.zeros((nworld, nv), dtype=int)
+    d.map_idof2dof = wp.zeros((nworld, nv), dtype=int)
+  dof_islandid = np.full(nv, -1, dtype=np.int32)
   if nisland > 0 and nidof > 0:
-    dof_islandid[:, :nidof] = mjd.dof_island[mjd.map_idof2dof[:nidof]]
-
-  d.map_dof2idof = wp.array(map_dof2idof, dtype=int)
-  d.map_idof2dof = wp.array(map_idof2dof, dtype=int)
-  d.dof_islandid = wp.array(dof_islandid, dtype=int)
+    dof_islandid[:nidof] = mjd.dof_island[mjd.map_idof2dof[:nidof]]
+  d.dof_islandid = _repeat_world(dof_islandid, (nworld, nv), int)
 
   # Constraint mapping arrays sized by njmax
-  map_efc2iefc = np.zeros((nworld, njmax), dtype=np.int32)
-  map_iefc2efc = np.zeros((nworld, njmax), dtype=np.int32)
-  efc_islandid = np.full((nworld, njmax), -1, dtype=np.int32)
+  map_efc2iefc = np.zeros(njmax, dtype=np.int32)
+  map_iefc2efc = np.zeros(njmax, dtype=np.int32)
+  efc_islandid = np.full(njmax, -1, dtype=np.int32)
 
   if nefc > 0:
-    map_efc2iefc[:, :nefc] = mjd.map_efc2iefc[:nefc]
-    map_iefc2efc[:, :nefc] = mjd.map_iefc2efc[:nefc]
+    map_efc2iefc[:nefc] = mjd.map_efc2iefc[:nefc]
+    map_iefc2efc[:nefc] = mjd.map_iefc2efc[:nefc]
     if nisland > 0:
       total_iefc = int(mjd.island_iefcadr[nisland - 1] + mjd.island_nefc[nisland - 1])
-      efc_islandid[:, :total_iefc] = mjd.efc_island[mjd.map_iefc2efc[:total_iefc]]
+      efc_islandid[:total_iefc] = mjd.efc_island[mjd.map_iefc2efc[:total_iefc]]
 
-  d.map_efc2iefc = wp.array(map_efc2iefc, dtype=int)
-  d.map_iefc2efc = wp.array(map_iefc2efc, dtype=int)
-  d.efc_islandid = wp.array(efc_islandid, dtype=int)
+  d.map_efc2iefc = _repeat_world(map_efc2iefc, (nworld, njmax), int)
+  d.map_iefc2efc = _repeat_world(map_iefc2efc, (nworld, njmax), int)
+  d.efc_islandid = _repeat_world(efc_islandid, (nworld, njmax), int)
 
 
 _AWAKE_TREEPAIR_FIELDS: tuple[str, ...] = (
@@ -3570,13 +3619,13 @@ def _sleep_arrays(mjm: mujoco.MjModel, tree_asleep: np.ndarray, nworld: int) -> 
   dof_awake_ind_1d[:nv_awake] = awake_dofs
 
   return {
-    "tree_asleep": wp.array(np.tile(tree_asleep_1d, (nworld, 1)), dtype=int),
-    "tree_awake": wp.array(np.tile(tree_awake_1d, (nworld, 1)), dtype=int),
+    "tree_asleep": _repeat_world(tree_asleep_1d, (nworld, tree_asleep_1d.size), int),
+    "tree_awake": _repeat_world(tree_awake_1d, (nworld, tree_awake_1d.size), int),
     "ntree_awake": wp.full((nworld,), ntree_awake, dtype=int),
-    "body_awake": wp.array(np.tile(body_awake_1d, (nworld, 1)), dtype=int),
-    "body_awake_ind": wp.array(np.tile(body_awake_ind_1d, (nworld, 1)), dtype=int),
+    "body_awake": _repeat_world(body_awake_1d, (nworld, body_awake_1d.size), int),
+    "body_awake_ind": _repeat_world(body_awake_ind_1d, (nworld, body_awake_ind_1d.size), int),
     "nbody_awake": wp.full((nworld,), nbody_awake, dtype=int),
-    "dof_awake_ind": wp.array(np.tile(dof_awake_ind_1d, (nworld, 1)), dtype=int),
+    "dof_awake_ind": _repeat_world(dof_awake_ind_1d, (nworld, dof_awake_ind_1d.size), int),
     "nv_awake": wp.full((nworld,), nv_awake, dtype=int),
   }
 
@@ -3705,10 +3754,11 @@ def make_data(
   for f in dataclasses.fields(types.Contact):
     if f.name in ["flex", "elem", "vert"]:
       contact_kwargs[f.name] = wp.full(naconmax, wp.vec2i(-1, -1)) if mjm.nflex > 0 else wp.empty(0, dtype=wp.vec2i)
+    elif f.name == "efc_address":
+      contact_kwargs[f.name] = wp.full((naconmax, sizes["nmaxpyramid"]), -1, dtype=int)
     else:
       contact_kwargs[f.name] = _create_array(None, f.type, sizes)
   contact = types.Contact(**contact_kwargs)
-  contact.efc_address = wp.array(np.full((naconmax, sizes["nmaxpyramid"]), -1, dtype=int), dtype=int)
 
   efc = _create_constraint(mjm, nworld, njmax, sizes)
 
@@ -3734,7 +3784,7 @@ def make_data(
   mocap_id = mjm.body_mocapid[mocap_body]
 
   d_kwargs = {
-    "qpos": wp.array(np.tile(mjm.qpos0, nworld), shape=(nworld, mjm.nq), dtype=float),
+    "qpos": _repeat_world(mjm.qpos0, (nworld, mjm.nq), float),
     "contact": contact,
     "efc": efc,
     "nworld": nworld,
@@ -3744,29 +3794,23 @@ def make_data(
     "njmax_pad": sizes["njmax_pad"],
     "njmax_nnz": njmax_nnz,
     # world body
-    "xquat": wp.array(np.tile(mjd.xquat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.quat),
-    "xiquat": wp.array(np.tile(mjd.xiquat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.quat),
+    "xquat": _repeat_world(mjd.xquat, (nworld, mjm.nbody), wp.quat),
+    "xiquat": _repeat_world(mjd.xiquat, (nworld, mjm.nbody), wp.quat),
     # static geoms
-    "geom_xpos": wp.array(np.tile(mjd.geom_xpos, (nworld, 1)), shape=(nworld, mjm.ngeom), dtype=wp.vec3),
-    "geom_xquat": wp.array(np.tile(mjd.geom_xquat, (nworld, 1)), shape=(nworld, mjm.ngeom), dtype=wp.quat),
+    "geom_xpos": _repeat_world(mjd.geom_xpos, (nworld, mjm.ngeom), wp.vec3),
+    "geom_xquat": _repeat_world(mjd.geom_xquat, (nworld, mjm.ngeom), wp.quat),
     # mocap
-    "mocap_pos": wp.array(np.tile(mjm.body_pos[mocap_body[mocap_id]], (nworld, 1)), shape=(nworld, mjm.nmocap), dtype=wp.vec3),
-    "mocap_quat": wp.array(
-      np.tile(mjm.body_quat[mocap_body[mocap_id]], (nworld, 1)), shape=(nworld, mjm.nmocap), dtype=wp.quat
-    ),
+    "mocap_pos": _repeat_world(mjm.body_pos[mocap_body[mocap_id]], (nworld, mjm.nmocap), wp.vec3),
+    "mocap_quat": _repeat_world(mjm.body_quat[mocap_body[mocap_id]], (nworld, mjm.nmocap), wp.quat),
     # equality constraints
-    "eq_active": wp.array(np.tile(mjm.eq_active0.astype(bool), (nworld, 1)), shape=(nworld, mjm.neq), dtype=bool),
+    "eq_active": _repeat_world(mjm.eq_active0.astype(bool), (nworld, mjm.neq), bool),
     # history
     "history": (
-      wp.array(np.tile(mjd.history, (nworld, 1)), shape=(nworld, mjm.nhistory), dtype=float)
-      if mjm.nhistory > 0
-      else wp.zeros((nworld, 0), dtype=float)
+      _repeat_world(mjd.history, (nworld, mjm.nhistory), float) if mjm.nhistory > 0 else wp.zeros((nworld, 0), dtype=float)
     ),
     # plastic
     "plastic": (
-      wp.array(np.tile(mjd.plastic, (nworld, 1)), shape=(nworld, mjm.nplastic), dtype=float)
-      if mjm.nplastic > 0
-      else wp.zeros((nworld, 0), dtype=float)
+      _repeat_world(mjd.plastic, (nworld, mjm.nplastic), float) if mjm.nplastic > 0 else wp.zeros((nworld, 0), dtype=float)
     ),
     # island arrays
     "nisland": None,
@@ -3946,27 +3990,25 @@ def put_data(
     if f.name in ["flex", "elem", "vert"] and mjm.nflex == 0:
       contact_kwargs[f.name] = wp.empty(0, dtype=wp.vec2i)
       continue
-    val = getattr(mjd.contact, f.name)
-    val = np.tile(val, (nworld,) + (1,) * (val.ndim - 1))
-    width = ((0, naconmax - val.shape[0]),) + ((0, 0),) * (val.ndim - 1)
-    val = np.pad(val, width)
-    contact_kwargs[f.name] = _create_array(val, f.type, sizes)
+    contact_kwargs[f.name] = _contact_array(getattr(mjd.contact, f.name), nworld, (naconmax,), f.type.dtype)
 
   contact = types.Contact(**contact_kwargs)
 
-  contact.efc_address = np.full((naconmax, sizes["nmaxpyramid"]), -1, dtype=int)
-  for i in range(mjd.ncon):
-    efc_address = mjd.contact.efc_address[i]
-    if efc_address == -1:
-      continue
-    condim = mjd.contact.dim[i]
-    ndim = max(1, 2 * (condim - 1)) if mjm.opt.cone == mujoco.mjtCone.mjCONE_PYRAMIDAL else condim
-    for j in range(nworld):
-      contact.efc_address[j * mjd.ncon + i, :ndim] = efc_address + np.arange(ndim)
-
-  contact.efc_address = wp.array(contact.efc_address, dtype=int)
-  contact.worldid = np.pad(np.repeat(np.arange(nworld), mjd.ncon), (0, naconmax - nworld * mjd.ncon))
-  contact.worldid = wp.array(contact.worldid, dtype=int)
+  # Constraint row addresses are local to each world.
+  efc_address = np.full((mjd.ncon, sizes["nmaxpyramid"]), -1, dtype=np.int32)
+  if mjd.ncon:
+    start = mjd.contact.efc_address
+    count = mjd.contact.dim
+    if mjm.opt.cone == mujoco.mjtCone.mjCONE_PYRAMIDAL:
+      count = np.maximum(1, 2 * (count - 1))
+    column = np.arange(sizes["nmaxpyramid"], dtype=np.int32)
+    valid = (start[:, None] >= 0) & (column < count[:, None])
+    np.add(start[:, None], column, out=efc_address, where=valid)
+  contact.efc_address = _contact_array(efc_address, nworld, (naconmax, sizes["nmaxpyramid"]), int, fill=-1)
+  contact.worldid = wp.zeros(naconmax, dtype=int)
+  if mjd.ncon:
+    dst = contact.worldid[: nworld * mjd.ncon].reshape((nworld, mjd.ncon))
+    _copy_worlds(dst.transpose(), np.arange(nworld, dtype=np.int32))
   con_type = np.full(mjd.ncon, int(types.ContactType.CONSTRAINT), dtype=int)
   if mjd.ncon > 0:
     exclude = mjd.contact.exclude[: mjd.ncon]
@@ -3977,29 +4019,13 @@ def put_data(
       & (mjd.contact.adhesion[: mjd.ncon] == 0.0)
     )
     con_type[is_speculative] |= int(types.ContactType.SPECULATIVE)
-  contact.type = wp.array(
-    np.pad(np.tile(con_type, nworld), (0, naconmax - nworld * mjd.ncon), constant_values=1),
-    dtype=int,
-  )
+  contact.type = _contact_array(con_type, nworld, (naconmax,), int, fill=1)
   # Native contacts have no collision-local ID and are not collision-sensor contacts.
   # Use a neutral tie breaker; physical contact fields distinguish imported contacts.
   contact.geomcollisionid = wp.zeros((naconmax,), dtype=int)
 
   # create efc
   efc = _create_constraint(mjm, nworld, njmax, sizes, mjd)
-
-  # make_constraint builds the block list in-kernel; put_data does not run it, so build it here
-  # -- otherwise solving a put_data state would assemble an empty J^T D J.
-  if is_sparse(mjm) and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
-    jtdaj_adr, jtdaj_nrow = _jtdaj_groups(mjm, mjd)
-    nblock = jtdaj_adr.shape[0]
-    adr_row = np.zeros(njmax, dtype=int)
-    nrow_row = np.zeros(njmax, dtype=int)
-    adr_row[:nblock] = jtdaj_adr
-    nrow_row[:nblock] = jtdaj_nrow
-    efc.jtdaj_adr = wp.array(np.tile(adr_row, (nworld, 1)), dtype=int)
-    efc.jtdaj_nrow = wp.array(np.tile(nrow_row, (nworld, 1)), dtype=int)
-    efc.jtdaj_nblock = wp.array(np.full(nworld, nblock, dtype=int), dtype=int)
 
   if is_sparse(mjm):
     J_rownnz = np.zeros(njmax, dtype=np.int32)
@@ -4016,10 +4042,10 @@ def put_data(
       else:
         _dense_J_to_sparse(mjd, supports, J_rownnz, J_rowadr, J_colind, J)
 
-    efc.J_rownnz = wp.array(np.tile(J_rownnz, (nworld, 1)), dtype=int)
-    efc.J_rowadr = wp.array(np.tile(J_rowadr, (nworld, 1)), dtype=int)
-    efc.J_colind = wp.array(np.tile(J_colind, (nworld, 1)).reshape((nworld, 1, -1)), dtype=int)
-    efc.J = wp.array(np.tile(J, (nworld, 1)).reshape((nworld, 1, -1)), dtype=float)
+    efc.J_rownnz = _repeat_world(J_rownnz, (nworld, njmax), int)
+    efc.J_rowadr = _repeat_world(J_rowadr, (nworld, njmax), int)
+    efc.J_colind = _repeat_world(J_colind, (nworld, 1, njmax_nnz), int)
+    efc.J = _repeat_world(J, (nworld, 1, njmax_nnz), float)
   else:
     efc.J_rownnz = wp.zeros((nworld, 0), dtype=int)
     efc.J_rowadr = wp.zeros((nworld, 0), dtype=int)
@@ -4031,9 +4057,9 @@ def put_data(
         mujoco.mju_sparse2dense(mj_efc_J, mjd.efc_J, mjd.efc_J_rownnz, mjd.efc_J_rowadr, mjd.efc_J_colind)
       else:
         mj_efc_J = mjd.efc_J.reshape((-1, mjm.nv))[: mjd.nefc]
-    efc_J = np.zeros((nworld, sizes["njmax_pad"], sizes["nv_pad"]), dtype=float)
-    efc_J[:, : mjd.nefc, : mjm.nv] = np.tile(mj_efc_J, (nworld, 1, 1))
-    efc.J = wp.array(efc_J, dtype=float)
+    efc_J = np.zeros((sizes["njmax_pad"], sizes["nv_pad"]), dtype=np.float32)
+    efc_J[: mjd.nefc, : mjm.nv] = mj_efc_J
+    efc.J = _repeat_world(efc_J, (nworld, *efc_J.shape), float)
 
   # create data
   d_kwargs = {
@@ -4075,9 +4101,7 @@ def put_data(
     **_sleep_arrays(mjm, tree_asleep_init, nworld),
     # plastic
     "plastic": (
-      wp.array(np.tile(mjd.plastic, (nworld, 1)), shape=(nworld, mjm.nplastic), dtype=float)
-      if mjm.nplastic > 0
-      else wp.zeros((nworld, 0), dtype=float)
+      _repeat_world(mjd.plastic, (nworld, mjm.nplastic), float) if mjm.nplastic > 0 else wp.zeros((nworld, 0), dtype=float)
     ),
   }
   for f in dataclasses.fields(types.Data):
@@ -4127,7 +4151,7 @@ def put_data(
           qLD[off : off + size * size] = np.linalg.cholesky(blk).T.reshape(-1)
   if lay["has_sparse"]:
     qLD[lay["total"] :] = mjd.qLD
-  d.qLD = wp.array(np.full((nworld, qld_total), qLD), dtype=float)
+  d.qLD = _repeat_world(qLD, (nworld, qld_total), float)
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
   _allocate_awake_treepairs(mjm, d, nworld)
