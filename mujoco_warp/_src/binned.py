@@ -92,3 +92,48 @@ def bin_add(bins: wp.vec4l, value: float) -> wp.vec4l: ...
 """
 )
 def bin_value(bins: wp.vec4l) -> float: ...
+
+
+# Finite float32 inputs use one-based leading bin indices from 1 to 22.
+EMPTY_SCALE = 32
+
+
+@wp.func
+def bin_index(value: float) -> int:
+  """Return the leading bin of a nonzero contribution (-1 for nonfinite inputs)."""
+  return int(bin_add(wp.vec4l(), value)[0])
+
+
+@wp.func
+def add_scaled(total: wp.array[wp.int64], slot: int, scale: int, value: float):
+  """Accumulate a nonzero value using the smallest bin index across all contributors.
+
+  Each aligned term has magnitude below 2^38. Callers limit the number of
+  contributions per output to at most 2^25 so the signed sum cannot overflow.
+  """
+  if scale < 0:
+    if not wp.isfinite(value):
+      # NaN or opposite infinities set both bits.
+      flags = 3 if wp.isnan(value) else (1 if value > 0.0 else 2)
+      wp.atomic_or(total, slot, wp.int64(flags))  # kernel_analyzer: ignore[atomic]
+    return
+
+  digits = bin_add(wp.vec4l(), value)
+  shift = int(digits[0]) - scale
+  if shift < 3:
+    n = digits[1]
+    if shift < 2:
+      n = n * wp.int64(8192) + digits[2]
+    if shift < 1:
+      n = n * wp.int64(8192) + digits[3]
+    wp.atomic_add(total, slot, n)  # kernel_analyzer: ignore[atomic]
+
+
+@wp.func
+def scaled_value(scale: int, total: wp.int64) -> float:
+  """Decode a scaled integer reduction, including empty and nonfinite sums."""
+  if scale == wp.static(EMPTY_SCALE):
+    return 0.0
+  if scale < 0:
+    return wp.nan if total == wp.int64(3) else (wp.inf if total == wp.int64(1) else -wp.inf)
+  return bin_value(wp.vec4l(wp.int64(scale), wp.int64(0), wp.int64(0), total))

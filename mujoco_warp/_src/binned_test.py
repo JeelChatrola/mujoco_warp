@@ -19,6 +19,7 @@ import numpy as np
 import warp as wp
 from absl.testing import absltest
 
+from mujoco_warp._src import binned
 from mujoco_warp._src.binned import bin_add
 from mujoco_warp._src.binned import bin_value
 
@@ -32,9 +33,29 @@ def _sum_rows(values_in: wp.array2d[float], result_out: wp.array[float]):
   result_out[row] = bin_value(bins)
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _scaled_rows(values_in: wp.array2d[float], total_out: wp.array2d[wp.int64], result_out: wp.array[float]):
+  row = wp.tid()
+  scale = int(binned.EMPTY_SCALE)
+  for col in range(values_in.shape[1]):
+    value = values_in[row, col]
+    if value != 0.0:
+      scale = wp.min(scale, binned.bin_index(value))
+  for col in range(values_in.shape[1]):
+    value = values_in[row, col]
+    if value != 0.0:
+      binned.add_scaled(total_out[row], 0, scale, value)
+  result_out[row] = binned.scaled_value(scale, total_out[row, 0])
+
+
 def _sum(values: np.ndarray) -> np.ndarray:
   result = wp.full(len(values), wp.inf, dtype=float)
-  wp.launch(_sum_rows, dim=len(values), inputs=[wp.array(values)], outputs=[result])
+  inputs = wp.array(values)
+  wp.launch(_sum_rows, dim=len(values), inputs=[inputs], outputs=[result])
+  scaled = wp.full(len(values), wp.inf, dtype=float)
+  total = wp.zeros((len(values), 1), dtype=wp.int64)
+  wp.launch(_scaled_rows, dim=len(values), inputs=[inputs], outputs=[total, scaled])
+  np.testing.assert_array_equal(scaled.numpy(), result.numpy())
   return result.numpy()
 
 

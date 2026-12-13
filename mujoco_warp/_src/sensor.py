@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional, Tuple
 
 import warp as wp
 
+from mujoco_warp._src import binned
 from mujoco_warp._src import history
 from mujoco_warp._src import math
 from mujoco_warp._src import ray
@@ -2270,6 +2271,8 @@ def _sensor_cutoff(
   sensor_ids: wp.array[int],
   sensor_compute: wp.array2d[bool],
   out_adr: wp.array2d[int],
+  scale_in: wp.array2d[int],
+  total_in: wp.array2d[wp.int64],
   # Data out:
   sensordata_out: wp.array2d[float],
 ):
@@ -2278,8 +2281,10 @@ def _sensor_cutoff(
   if sensor_compute.shape[0] > 0 and not sensor_compute[worldid, sensorid]:
     return
   sensor_adr = out_adr[worldid % out_adr.shape[0]]
-  adr = sensor_adr[sensorid]
-  val = sensordata_in[worldid, adr]
+  if total_in:
+    val = binned.scaled_value(scale_in[worldid, cutoffid], total_in[worldid, cutoffid])
+  else:
+    val = sensordata_in[worldid, sensor_adr[sensorid]]
 
   _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, sensordata_out[worldid])
 
@@ -2629,7 +2634,7 @@ def _incident_sensor(slot: int, bodies: wp.vec2i, bybody: wp.array2d[int]) -> in
 
 
 @cache_kernel
-def _sensor_touch(deterministic: bool = False):
+def _sensor_touch(use_bins: bool, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2662,12 +2667,18 @@ def _sensor_touch(deterministic: bool = False):
     out_adr: wp.array2d[int],
     # Data out:
     sensordata_out: wp.array2d[float],
+    # Out:
+    scale_out: wp.array2d[int],
+    force_out: wp.array2d[float],
   ):
-    conid, sensortouchadrid = wp.tid()
+    conid, slot = wp.tid()
+    sensortouchadrid = slot
 
     if conid >= nacon_in[0]:
       return
 
+    if wp.static(use_bins):
+      force_out[conid, slot] = 0.0
     conbody = _contact_bodies(geom_bodyid, contact_geom_in[conid], contact_body_in, conid)
     if sensor_touch_bybody.shape[1]:
       sensortouchadrid = _incident_sensor(sensortouchadrid, conbody, sensor_touch_bybody)
@@ -2718,10 +2729,45 @@ def _sensor_touch(deterministic: bool = False):
         site_type[objid],
       )
       if dist >= 0.0:
-        adr = sensor_adr[sensorid]
-        wp.atomic_add(sensordata_out[worldid], adr, normalforce)
+        if wp.static(use_bins):
+          force_out[conid, slot] = normalforce
+          wp.atomic_min(scale_out, worldid, sensortouchadrid, binned.bin_index(normalforce))
+        else:
+          adr = sensor_adr[sensorid]
+          wp.atomic_add(sensordata_out[worldid], adr, normalforce)
 
   return kernel
+
+
+@wp.kernel
+def _add_touch_forces(
+  # Model:
+  geom_bodyid: wp.array[int],
+  sensor_touch_bybody: wp.array2d[int],
+  # Data in:
+  contact_geom_in: wp.array[wp.vec2i],
+  contact_worldid_in: wp.array[int],
+  nacon_in: wp.array[int],
+  # In:
+  contact_body_in: wp.array[wp.vec2i],
+  force_in: wp.array2d[float],
+  scale_in: wp.array2d[int],
+  # Out:
+  total_out: wp.array2d[wp.int64],
+):
+  conid, slot = wp.tid()
+  if conid >= nacon_in[0]:
+    return
+  force = force_in[conid, slot]
+  if force == 0.0:
+    return
+
+  worldid = contact_worldid_in[conid]
+  touchid = slot
+  if sensor_touch_bybody.shape[1]:
+    bodies = _contact_bodies(geom_bodyid, contact_geom_in[conid], contact_body_in, conid)
+    touchid = _incident_sensor(slot, bodies, sensor_touch_bybody)
+  binned.add_scaled(total_out[worldid], touchid, scale_in[worldid, touchid], force)
 
 
 @wp.func
@@ -3597,15 +3643,26 @@ def _compute_sensor_acc(
   if has_touch:
 
     def _run_touch():
+      work = (d.naconmax, 2 * m.sensor_touch_bybody.shape[1] or m.sensor_touch_adr.size)
+      sensors = (d.nworld, m.sensor_touch_adr.size)
+      deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+      # Each contact can contribute at most once to each touch sensor.
+      use_bins = deterministic and d.naconmax < (1 << 25)
+      scale, force, total = None, None, None
+      if use_bins:
+        scale = wp.full(sensors, binned.EMPTY_SCALE, dtype=int)
+        force = wp.empty(work, dtype=float)
+        total = wp.zeros(sensors, dtype=wp.int64)
+      else:
+        wp.launch(
+          _zero_sensor,
+          dim=(d.nworld, m.sensor_touch_adr.size),
+          inputs=[m.sensor_touch_adr, sensor_compute, out_adr],
+          outputs=[sensordata_out],
+        )
       wp.launch(
-        _zero_sensor,
-        dim=(d.nworld, m.sensor_touch_adr.size),
-        inputs=[m.sensor_touch_adr, sensor_compute, out_adr],
-        outputs=[sensordata_out],
-      )
-      wp.launch(
-        _sensor_touch(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-        dim=(d.naconmax, 2 * m.sensor_touch_bybody.shape[1] or m.sensor_touch_adr.size),
+        _sensor_touch(use_bins, deterministic),
+        dim=work,
         inputs=[
           m.opt.cone,
           m.geom_bodyid,
@@ -3629,8 +3686,15 @@ def _compute_sensor_acc(
           sensor_compute,
           out_adr,
         ],
-        outputs=[sensordata_out],
+        outputs=[sensordata_out, scale, force],
       )
+      if use_bins:
+        wp.launch(
+          _add_touch_forces,
+          dim=work,
+          inputs=[m.geom_bodyid, m.sensor_touch_bybody, d.contact.geom, d.contact.worldid, d.nacon, contact_body, force, scale],
+          outputs=[total],
+        )
       wp.launch(
         _sensor_cutoff,
         dim=(d.nworld, m.sensor_touch_adr.size),
@@ -3642,6 +3706,8 @@ def _compute_sensor_acc(
           m.sensor_touch_adr,
           sensor_compute,
           out_adr,
+          scale,
+          total,
         ],
         outputs=[sensordata_out],
       )
@@ -3740,6 +3806,8 @@ def _compute_sensor_acc(
       m.sensor_tendonactfrc_adr,
       sensor_compute,
       out_adr,
+      None,
+      None,
     ],
     outputs=[sensordata_out],
   )

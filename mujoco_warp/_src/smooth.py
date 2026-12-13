@@ -18,11 +18,10 @@ from typing import Optional, Tuple
 
 import warp as wp
 
+from mujoco_warp._src import binned
 from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
-from mujoco_warp._src.binned import bin_add
-from mujoco_warp._src.binned import bin_value
 from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.island import is_repeated_fixed_support_efc
 from mujoco_warp._src.types import MJ_MAXVAL
@@ -2674,8 +2673,8 @@ def _cfrc_ext_contact(use_bins: bool, deterministic: bool = False):
           wrench_out[contactid, side] = wrench
           for k in range(6):
             if wrench[k] != 0.0:
-              index = bin_add(wp.vec4l(), wrench[k])[0]
-              wp.atomic_min(scale_out, worldid, body, k, int(index))
+              index = binned.bin_index(wrench[k])
+              wp.atomic_min(scale_out, worldid, body, k, index)
     else:
       # contact force on bodies
       if id1:
@@ -2719,23 +2718,7 @@ def _add_contact_wrenches(
       for k in range(6):
         value = wrench[k]
         if value != 0.0:
-          scale = scale_in[worldid, body, k]
-          if scale < 0:
-            if not wp.isfinite(value):
-              # NaN or opposite infinities set both bits.
-              flags = 3 if wp.isnan(value) else (1 if value > 0.0 else 2)
-              wp.atomic_or(total_out, worldid, body, k, wp.int64(flags))  # kernel_analyzer: ignore[atomic]
-          else:
-            digits = bin_add(wp.vec4l(), value)
-            shift = int(digits[0]) - scale
-            unit = wp.int64(8192)
-            if shift < 3:
-              n = digits[1]
-              if shift < 2:
-                n = n * unit + digits[2]
-              if shift < 1:
-                n = n * unit + digits[3]
-              wp.atomic_add(total_out, worldid, body, k, n)  # kernel_analyzer: ignore[atomic]
+          binned.add_scaled(total_out[worldid, body], k, scale_in[worldid, body, k], value)
 
 
 @wp.kernel
@@ -2749,13 +2732,7 @@ def _finish_contact_wrenches(
   worldid, body = wp.tid()
   wrench = wp.spatial_vector()
   for k in range(6):
-    scale = scale_in[worldid, body, k]
-    if scale < 32:
-      n = total_in[worldid, body, k]
-      if scale < 0:
-        wrench[k] = wp.nan if n == wp.int64(3) else (wp.inf if n == wp.int64(1) else -wp.inf)
-      else:
-        wrench[k] = bin_value(wp.vec4l(wp.int64(scale), wp.int64(0), wp.int64(0), n))
+    wrench[k] = binned.scaled_value(scale_in[worldid, body, k], total_in[worldid, body, k])
   cfrc_ext_out[worldid, body] = cfrc_ext_out[worldid, body] + wrench
 
 
@@ -3131,7 +3108,7 @@ def rne_postconstraint(
     # contact fit in a signed 64-bit sum below 2^24 contacts. Keep the record
     # path for larger capacities or very few contacts per body.
     use_bins = deterministic and d.naconmax < (1 << 24) and 3 * d.nworld * m.nbody <= 4 * d.naconmax
-    scale = wp.full((d.nworld, m.nbody, 6), 32, dtype=int) if use_bins else None
+    scale = wp.full((d.nworld, m.nbody, 6), binned.EMPTY_SCALE, dtype=int) if use_bins else None
     wrench = wp.empty((d.naconmax, 2), dtype=wp.spatial_vector) if use_bins else None
     wp.launch(
       _cfrc_ext_contact(use_bins, deterministic),
