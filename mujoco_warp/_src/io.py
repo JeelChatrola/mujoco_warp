@@ -2057,36 +2057,17 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     elemid = np.where(present, adr, mjm.nC)
     tile.elemid = wp.array(elemid.reshape(-1).astype(np.int32), dtype=int)
 
-  # indices for sparse qD_fullm (used in RNE derivatives)
-  # D-structure is the full square sparsity pattern (both upper and lower triangle)
-  m.qD_fullm_i, m.qD_fullm_j = [], []
-  for i in range(mjm.nv):
-    rowadr = mjm.D_rowadr[i]
-    rownnz = mjm.D_rownnz[i]
-    for k in range(rownnz):
-      m.qD_fullm_i.append(i)
-      m.qD_fullm_j.append(int(mjm.D_colind[rowadr + k]))
+  # D lists the full symmetric pattern in row and column order. Its map
+  # to M omits entries that are structurally zero for simple DOFs.
   m.nD = mjm.nD
-
-  # Gather-based sparse mul_m: for each row, all (col, madr) including diagonal
-  row_elements = [[] for _ in range(mjm.nv)]
-
-  for i in range(mjm.nv):
-    rowadr = mjm.M_rowadr[i]
-    rownnz = mjm.M_rownnz[i]
-    for k in range(rownnz):
-      madr = rowadr + k
-      col = int(mjm.M_colind[madr])
-      row_elements[i].append((col, madr))  # row i gathers M[i,col] * vec[col]
-      if i != col:
-        row_elements[col].append((i, madr))  # row col gathers M[i,col] * vec[i]
-
-  # Flatten into CSR-like arrays
-  m.M_mulm_rowadr = [0]
-  m.M_mulm_entry = []
-  for row in row_elements:
-    m.M_mulm_entry.extend((int(madr) << 32) | col for col, madr in row)
-    m.M_mulm_rowadr.append(len(m.M_mulm_entry))
+  m.qD_fullm_i = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.D_rownnz)
+  m.qD_fullm_j = mjm.D_colind
+  present = mjm.mapM2D >= 0
+  counts = np.bincount(m.qD_fullm_i[present], minlength=mjm.nv)
+  m.M_mulm_rowadr = np.empty(mjm.nv + 1, dtype=np.int32)
+  m.M_mulm_rowadr[0] = 0
+  np.cumsum(counts, out=m.M_mulm_rowadr[1:])
+  m.M_mulm_entry = (mjm.mapM2D[present].astype(np.uint64) << 32) | mjm.D_colind[present].astype(np.uint64)
 
   m.flexedge_J_rownnz = mjm.flexedge_J_rownnz
   m.flexedge_J_rowadr = mjm.flexedge_J_rowadr
@@ -2329,23 +2310,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   ntiles = max(1, (m.nv_pad + tile - 1) // tile)
   M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
   M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
-  for i in range(mjm.nv):
-    pi = int(h_perm[i]) if has_h_perm else i
-    rowadr = mjm.M_rowadr[i]
-    rownnz = mjm.M_rownnz[i]
-    for k in range(rownnz):
-      col = int(mjm.M_colind[rowadr + k])
-      pj = int(h_perm[col]) if has_h_perm else col
-      r, c = (pj, pi) if pj <= pi else (pi, pj)
-      tr, tc = r // tile, c // tile
-      if tr < tc:
-        M_tile_colmask[tc, tr // 64] |= np.uint64(1) << np.uint64(tr % 64)
-      elif r != c:
-        M_tile_offdiag[tc] = 1
-  has_efm_k_mask = bool(mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and m.nefmK > 0)
-  if has_efm_k_mask:
-    rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), m.efm_K_rownnz)
-    cols = m.efm_K_colind
+
+  def add_tile_pattern(rows, cols):
     pr = h_perm[rows] if has_h_perm else rows
     pc = h_perm[cols] if has_h_perm else cols
     ti, tc = pr // tile, pc // tile
@@ -2357,6 +2323,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       np.uint64(1) << (lo[off_tile] % 64).astype(np.uint64),
     )
     M_tile_offdiag[ti[(~off_tile) & (pr != pc)]] = 1
+
+  add_tile_pattern(m.M_hinit_i, mjm.M_colind)
+  has_efm_k_mask = bool(mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and m.nefmK > 0)
+  if has_efm_k_mask:
+    add_tile_pattern(np.repeat(np.arange(mjm.nv, dtype=np.int32), m.efm_K_rownnz), m.efm_K_colind)
   m.M_tile_colmask = M_tile_colmask
   m.M_tile_offdiag = M_tile_offdiag
   m.M_tile_size = tile
