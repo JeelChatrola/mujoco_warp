@@ -799,6 +799,45 @@ def _lowest_common_ancestor(body_parentid: np.ndarray, body1: int, body2: int) -
   return int(body1)
 
 
+def _sensor_body_index(mjm: mujoco.MjModel, ids: np.ndarray, touch: bool = False) -> np.ndarray:
+  """Map bodies to candidate sensor indices within one stage, or use the direct scan."""
+  empty = np.empty((mjm.nbody, 0), dtype=np.int32)
+  if ids.size < 3 or mjm.nflex:
+    return empty
+
+  if touch:
+    body = mjm.site_bodyid[mjm.sensor_objid[ids]]
+  else:
+    # A successful match must involve either exact selector. Prefer the rarer
+    # body so e.g. a shared floor does not own every sensor.
+    def exact_body(kind, index):
+      result = np.full(ids.size, -1, dtype=np.int32)
+      is_body = kind == mujoco.mjtObj.mjOBJ_BODY
+      is_geom = kind == mujoco.mjtObj.mjOBJ_GEOM
+      result[is_body] = index[is_body]
+      result[is_geom] = mjm.geom_bodyid[index[is_geom]]
+      return result
+
+    a = exact_body(mjm.sensor_objtype[ids], mjm.sensor_objid[ids])
+    b = exact_body(mjm.sensor_reftype[ids], mjm.sensor_refid[ids])
+    if np.any((a < 0) & (b < 0)):
+      return empty
+    counts = np.bincount(np.concatenate((a[a >= 0], b[b >= 0])), minlength=mjm.nbody)
+    body = np.where((a < 0) | ((b >= 0) & (counts[b] < counts[a])), b, a)
+
+  counts = np.bincount(body, minlength=mjm.nbody)
+  width = int(counts.max())
+  # Visit both sides of a contact. Avoid padding the table for very skewed distributions.
+  if 2 * width >= ids.size or mjm.nbody * width > 4 * (mjm.nbody + ids.size):
+    return empty
+
+  result = np.full((mjm.nbody, width), -1, dtype=np.int32)
+  order = np.argsort(body, kind="stable")
+  slot = np.arange(ids.size) - np.repeat(np.cumsum(counts) - counts, counts)
+  result[body[order], slot] = order
+  return result
+
+
 def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) -> types.Model:
   """Creates a model on device.
 
@@ -1766,6 +1805,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.sensor_contact_pos_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_POS))[0]
   m.sensor_contact_vel_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL))[0]
   m.sensor_contact_acc_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC))[0]
+  m.sensor_touch_bybody = _sensor_body_index(mjm, m.sensor_touch_adr, touch=True)
+  m.sensor_contact_pos_bybody = _sensor_body_index(mjm, m.sensor_contact_pos_adr)
+  m.sensor_contact_vel_bybody = _sensor_body_index(mjm, m.sensor_contact_vel_adr)
+  m.sensor_contact_acc_bybody = _sensor_body_index(mjm, m.sensor_contact_acc_adr)
   m.sensor_rne_postconstraint = bool(
     np.isin(
       mjm.sensor_type,
@@ -2392,6 +2435,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nsensor_tendonactfrc": len(m.sensor_tendonactfrc_adr),
       "nsensor_contact_pos": len(m.sensor_contact_pos_adr),
       "nsensor_contact_vel": len(m.sensor_contact_vel_adr),
+      "nsensor_touch_bybody": m.sensor_touch_bybody.shape[1],
+      "nsensor_contact_pos_bybody": m.sensor_contact_pos_bybody.shape[1],
+      "nsensor_contact_vel_bybody": m.sensor_contact_vel_bybody.shape[1],
+      "nsensor_contact_acc_bybody": m.sensor_contact_acc_bybody.shape[1],
       "nsensor_contact_acc": len(m.sensor_contact_acc_adr),
       "nsensor_collision_start_adr": len(m.sensor_collision_start_adr),
       "nqLD_fused_level_adr": len(m.qLD_fused_level_adr),

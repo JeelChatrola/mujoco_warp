@@ -1058,6 +1058,50 @@ class SensorTest(parameterized.TestCase):
       self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
 
   @parameterized.parameters(1, 2)
+  def test_contact_sensors_indexed_by_body(self, nworld):
+    """Compare every stage with native sensors, including reversed contacts and empty rows."""
+    bodies = []
+    sensors = []
+    for i in range(6):
+      bodies.append(f"""
+        <body name="pad{i}" pos="{i * 0.4} 0 {0.09 if i < 5 else 1.0}">
+          <freejoint/>
+          <geom name="ball{i}" size=".1" mass="1"/>
+          <site name="site{i}" size=".15"/>
+        </body>""")
+      sensors.append(f"""
+        <touch site="site{i}"/>
+        <contact geom1="floor" body2="pad{i}" data="found normal"/>
+        <contact geom1="ball{i}" geom2="floor" data="found linvel"/>
+        <contact body1="pad{i}" data="found force"/>
+        <contact geom1="floor" geom2="ball{i}" data="found force" reduce="maxforce"/>""")
+    mjm, mjd, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="elliptic"/>
+        <worldbody>
+          <geom type="plane" name="floor" size="3 3 .1"/>
+          {"".join(bodies)}
+        </worldbody>
+        <sensor>{"".join(sensors)}</sensor>
+      </mujoco>""",
+      nworld=nworld,
+    )
+    mjd.qvel[::6] = np.arange(1, 7) * 0.04
+    mujoco.mj_forward(mjm, mjd)
+    self.assertEqual(mjd.ncon, 5)
+    d = mjw.put_data(mjm, mjd, nworld=nworld)
+    self.assertEqual(m.sensor_touch_bybody.shape[1], 1)
+    self.assertEqual(m.sensor_contact_pos_bybody.shape[1], 1)
+    self.assertEqual(m.sensor_contact_vel_bybody.shape[1], 1)
+    self.assertEqual(m.sensor_contact_acc_bybody.shape[1], 2)
+    d.sensordata.fill_(42.0)
+    mjw.sensor_pos(m, d)
+    mjw.sensor_vel(m, d)
+    mjw.sensor_acc(m, d)
+    _assert_eq(d.sensordata.numpy(), np.tile(mjd.sensordata, (nworld, 1)), "indexed sensors")
+
+  @parameterized.parameters(1, 2)
   def test_contact_sensor_stage(self, nworld):
     """Test contact sensor stage selection between POS and ACC stages."""
     mjm, mjd, m, d = test_data.fixture(

@@ -1397,7 +1397,9 @@ def _compute_sensor_pos(
   )
 
   if type_mask & (1 << int(SensorType.CONTACT)):
-    _eval_sensor_contact(m, d, m.sensor_contact_pos_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
+    _eval_sensor_contact(
+      m, d, m.sensor_contact_pos_adr, m.sensor_contact_pos_bybody, sensor_compute, out_adr, sensordata_out, sensor_active
+    )
 
 
 @event_scope
@@ -2088,7 +2090,9 @@ def _compute_sensor_vel(
     _run_if_active(m, sensor_active, _run_tactile, type_mask=1 << int(SensorType.TACTILE))
 
   if type_mask & (1 << int(SensorType.CONTACT)):
-    _eval_sensor_contact(m, d, m.sensor_contact_vel_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
+    _eval_sensor_contact(
+      m, d, m.sensor_contact_vel_adr, m.sensor_contact_vel_bybody, sensor_compute, out_adr, sensordata_out, sensor_active
+    )
 
 
 @event_scope
@@ -2493,6 +2497,17 @@ def _zero_sensor(
   sensordata_out[worldid, out_adr[worldid % out_adr.shape[0], sensorid]] = 0.0
 
 
+@wp.func
+def _incident_sensor(slot: int, geom: wp.vec2i, geom_bodyid: wp.array[int], bybody: wp.array2d[int]) -> int:
+  """Return a sensor candidate from one side of a contact, skipping padding and duplicate bodies."""
+  width = bybody.shape[1]
+  side = slot // width
+  body = geom_bodyid[geom[side]]
+  if side == 1 and body == geom_bodyid[geom[0]]:
+    return -1
+  return bybody[body, slot % width]
+
+
 @cache_kernel
 def _sensor_touch(deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -2509,6 +2524,7 @@ def _sensor_touch(deterministic: bool = False):
     site_size: wp.array[wp.vec3],
     sensor_objid: wp.array[int],
     sensor_touch_adr: wp.array[int],
+    sensor_touch_bybody: wp.array2d[int],
     # Data in:
     site_xpos_in: wp.array2d[wp.vec3],
     site_xquat_in: wp.array2d[wp.quat],
@@ -2530,6 +2546,11 @@ def _sensor_touch(deterministic: bool = False):
 
     if conid >= nacon_in[0]:
       return
+
+    if sensor_touch_bybody.shape[1]:
+      sensortouchadrid = _incident_sensor(sensortouchadrid, contact_geom_in[conid], geom_bodyid, sensor_touch_bybody)
+      if sensortouchadrid < 0:
+        return
 
     sensorid = sensor_touch_adr[sensortouchadrid]
     worldid = contact_worldid_in[conid]
@@ -2893,6 +2914,7 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     nacon_in: wp.array[int],
     # In:
     sensor_contact_adr_in: wp.array[int],
+    sensor_contact_bybody: wp.array2d[int],
     sensor_compute: wp.array2d[bool],
     # Data out:
     overflow_out: wp.array[int],
@@ -2902,7 +2924,6 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     sensor_contact_criteria_out: wp.array3d[float],
   ):
     contactsensorid, contactid = wp.tid()
-    sensorid = sensor_contact_adr_in[contactsensorid]
 
     if contactid >= wp.min(nacon_in[0], contact_geom_in.shape[0]):
       return
@@ -2910,6 +2931,12 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     if not (contact_type_in[contactid] & ContactType.CONSTRAINT):
       return
 
+    if sensor_contact_bybody.shape[1]:
+      contactsensorid = _incident_sensor(contactsensorid, contact_geom_in[contactid], geom_bodyid, sensor_contact_bybody)
+      if contactsensorid < 0:
+        return
+
+    sensorid = sensor_contact_adr_in[contactsensorid]
     worldid = contact_worldid_in[contactid]
     if sensor_compute.shape[0] > 0 and not sensor_compute[worldid, sensorid]:
       return
@@ -3312,6 +3339,7 @@ def _eval_sensor_contact(
   m: Model,
   d: Data,
   sensor_contact_adr: wp.array[int],
+  sensor_contact_bybody: wp.array2d[int],
   sensor_compute: wp.array2d[bool],
   out_adr: wp.array2d[int],
   sensordata_out: wp.array2d[float],
@@ -3332,7 +3360,7 @@ def _eval_sensor_contact(
     sensor_contact_criteria.fill_(1.0e32)
     wp.launch(
       _contact_match_builder(int(m.opt.warn_overflow), bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-      dim=(ncontact, d.naconmax),
+      dim=(2 * sensor_contact_bybody.shape[1] or ncontact, d.naconmax),
       inputs=[
         m.opt.cone,
         maxmatch,
@@ -3360,6 +3388,7 @@ def _eval_sensor_contact(
         d.efc.force,
         d.nacon,
         sensor_contact_adr,
+        sensor_contact_bybody,
         sensor_compute,
       ],
       outputs=[d.overflow, sensor_contact_nmatch, sensor_contact_matchid, sensor_contact_criteria],
@@ -3435,7 +3464,7 @@ def _compute_sensor_acc(
       )
       wp.launch(
         _sensor_touch(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-        dim=(d.naconmax, m.sensor_touch_adr.size),
+        dim=(d.naconmax, 2 * m.sensor_touch_bybody.shape[1] or m.sensor_touch_adr.size),
         inputs=[
           m.opt.cone,
           m.geom_bodyid,
@@ -3444,6 +3473,7 @@ def _compute_sensor_acc(
           m.site_size,
           m.sensor_objid,
           m.sensor_touch_adr,
+          m.sensor_touch_bybody,
           d.site_xpos,
           d.site_xquat,
           d.contact.pos,
@@ -3477,7 +3507,9 @@ def _compute_sensor_acc(
     _run_if_active(m, sensor_active, _run_touch, sensor_ids=m.sensor_touch_adr)
 
   if type_mask & (1 << int(SensorType.CONTACT)):
-    _eval_sensor_contact(m, d, m.sensor_contact_acc_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
+    _eval_sensor_contact(
+      m, d, m.sensor_contact_acc_adr, m.sensor_contact_acc_bybody, sensor_compute, out_adr, sensordata_out, sensor_active
+    )
 
   if not skip_rne_postconstraint:
     if force_rne_postconstraint:
