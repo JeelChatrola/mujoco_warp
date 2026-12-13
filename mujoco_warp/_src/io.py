@@ -1357,7 +1357,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # Bodies are in depth-first order. Each visit replaces only the last
   # body of the current path. Copy the path once at each leaf, omitting world.
-  leaf = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody) == 0
+  nchild = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody)
+  leaf = nchild == 0
   leaf[0] = False
   m.nbranch = int(np.count_nonzero(leaf))
   m.body_branch_start = np.zeros(m.nbranch + 1, dtype=np.int32)
@@ -1374,6 +1375,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       if leaf[i]:
         m.body_branches[offset : offset + depth] = path[:depth]
         offset += depth
+  m.branch_stages = _branch_stages(mjm, nchild, m.body_branches.size)
   m.kinematics_lanes = _kinematics_lanes(mjm)
 
   m.mocap_bodyid = np.arange(mjm.nbody)[mjm.body_mocapid >= 0]
@@ -2426,6 +2428,32 @@ def _island_tree_nv(tree_dofnum) -> int:
   """Padded size of the largest tree of 17 to 32 DOFs; 16 if there is none."""
   sizes = [int(n) for n in tree_dofnum if 16 < n <= 32]
   return (max(sizes) + 3) // 4 * 4 if sizes else 16
+
+
+def _branch_stages(mjm: mujoco.MjModel, nchild: np.ndarray, visits: int) -> tuple[tuple[wp.array, wp.array], ...]:
+  """Split a heavily shared tree at forks, running each chain after its parent."""
+  if visits < max(2048, 8 * mjm.nbody):
+    return ()
+
+  # In depth-first order the nodes of each unbranched chain are contiguous.
+  parent = mjm.body_parentid[1:]
+  starts = np.flatnonzero((parent == 0) | (nchild[parent] > 1)) + 1
+  ends = np.append(starts[1:], mjm.nbody)
+  level = np.zeros(mjm.nbody, dtype=np.int32)
+  for begin, end in zip(starts, ends):
+    depth = level[mjm.body_parentid[begin]] + 1
+    if depth > 8:
+      # Avoid a long sequence of tiny launches for a skewed tree.
+      return ()
+    level[begin:end] = depth
+
+  stages = []
+  for i in range(1, level.max() + 1):
+    body = np.flatnonzero(level == i)
+    lengths = (ends - starts)[level[starts] == i]
+    offsets = np.concatenate(([0], np.cumsum(lengths)))
+    stages.append((wp.array(body, dtype=int), wp.array(offsets, dtype=int)))
+  return tuple(stages)
 
 
 def _kinematics_lanes(mjm: mujoco.MjModel) -> tuple[types.LaneSet, ...]:
