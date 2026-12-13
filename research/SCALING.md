@@ -1,5 +1,7 @@
 # MuJoCo Warp scaling results
 
+[Follow-up measurements](CAPACITY.md) cover shared actuator targets, sparse constraint sorting and deterministic batches up to 131,072 G1 worlds.
+
 The largest robot gains were in deterministic simulation. On an RTX 5070 Ti, 512 Unitree G1s took **0.736 ms per step** instead of **121.31 ms** on the 64-step flat-ground replay. This includes all 512 worlds. All six 64-step deterministic workloads matched the upstream trajectory digest. Default-mode controls were within 2.1% of upstream in the separate short trials.
 
 These results compare [upstream 666d4a34](https://github.com/google-deepmind/mujoco_warp/tree/666d4a34c67f603151f2251c5525e5a21c4f65e7) and [the combined implementation at 6e049b49](https://github.com/JeelChatrola/mujoco_warp/tree/6e049b49cde16e2ee64862bf5e84d41dcd8410ee). The [earlier report](../PERFORMANCE.md) covers adhesion and mesh/ray changes in isolation. The ratios in these reports overlap and should never be multiplied.
