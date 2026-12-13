@@ -2458,8 +2458,8 @@ class SensorTest(parameterized.TestCase):
     if nworld == 2:
       self.assertNotAlmostEqual(float(sdata[0]), float(sdata[1]), places=4)
 
-  @parameterized.parameters(1, 2)
-  def test_touch_sensor_cutoff(self, nworld):
+  @parameterized.product(nworld=(1, 2), deterministic=(False, True))
+  def test_touch_sensor_cutoff(self, nworld, deterministic):
     """Tests that touch sensors apply sensor_cutoff clamping."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
@@ -2482,6 +2482,7 @@ class SensorTest(parameterized.TestCase):
       nworld=nworld,
     )
 
+    m.opt.deterministic = deterministic
     mjds = [mjd]
     if nworld == 2:
       mjd1 = mujoco.MjData(mjm)
