@@ -15,6 +15,7 @@
 import dataclasses
 import enum
 import operator
+from functools import cached_property
 from typing import Callable, Optional
 
 import mujoco
@@ -1963,7 +1964,8 @@ class Model:
     qLD_updates: sparse factor updates grouped by tree level
     qLD_all_updates: tuple of all levels concatenated
     qLD_level_offsets: tuple of start offsets for each level
-    M_elemid: (row, col) -> CSR madr addresses; -1 if not a chain ancestor
+    M_dense_adr: dense CSR address lookup for small Newton systems, empty for large systems
+    M_elemid: full (row, col) to CSR address lookup, materialized on first access for large models
     M_hinit_i: row index of each CSR M entry; for densifying M into the dense Newton H (nC,)
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
                     sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
@@ -2614,7 +2616,7 @@ class Model:
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)
   qLD_level_offsets: array("nqLD_level_offsets", int)
-  M_elemid: array("nv", "nv", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
+  M_dense_adr: array("nMlookup", "nMlookup", int)
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
   M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it
@@ -2676,6 +2678,19 @@ class Model:
   flex_rodedge_jnt: array("nflexrodedge", int)
   flex_elem_rodedge: array("nflexelem", wp.vec2i)
   flex_vert_rodelem: array("nflexvert", int)
+
+  @cached_property
+  def M_elemid(self) -> wp.array:
+    """Return the full (nv, nv) CSR address table, with -1 for structurally absent entries."""
+    if self.M_dense_adr.shape[0] == self.nv:
+      return self.M_dense_adr
+
+    from mujoco_warp._src import support
+
+    device = self.M_colind.device
+    result = wp.full((self.nv, self.nv), -1, dtype=int, device=device)
+    wp.launch(support._mass_addresses, dim=self.nC, inputs=[self.M_hinit_i, self.M_colind], outputs=[result], device=device)
+    return result
 
 
 class ContactType(enum.IntFlag):

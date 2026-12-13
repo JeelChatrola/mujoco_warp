@@ -42,6 +42,12 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
+@wp.kernel(enable_backward=False)
+def _mass_addresses(row: wp.array[int], col: wp.array[int], out: wp.array2d[int]):
+  i = wp.tid()
+  out[row[i], col[i]] = i
+
+
 # TODO(team): kernel analyzer array slice?
 @wp.func
 def next_act(

@@ -1884,21 +1884,13 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.qLD_all_updates = all_updates_flat if all_updates_flat else [(0, 0, 0)]
   m.qLD_level_offsets = level_offsets
 
-  # M_elemid maps (row, col) -> madr index in the native CSR M layout
-  M_elemid = np.full((mjm.nv, mjm.nv), -1, dtype=np.int32)
-  # M_hinit_i: row index of each CSR entry (its madr is the flat index). The dense Newton H-init
-  # uses (M_hinit_i, M_colind) to scatter M's upper triangle into the dense H tile from CSR.
-  M_hinit_i = np.zeros(mjm.nC, dtype=np.int32)
-  for i in range(mjm.nv):
-    rowadr = mjm.M_rowadr[i]
-    rownnz = mjm.M_rownnz[i]
-    for k in range(rownnz):
-      madr = rowadr + k
-      col = int(mjm.M_colind[madr])
-      M_elemid[i, col] = madr
-      M_hinit_i[madr] = i
-  m.M_elemid = M_elemid
-  m.M_hinit_i = M_hinit_i
+  # Large Newton systems scatter CSR entries directly. Only the small Hessian
+  # initialization kernel needs a dense address table.
+  m.M_hinit_i = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.M_rownnz)
+  nlookup = mjm.nv if mjm.nv <= types.CHOLESKY_LARGE_DIM else 0
+  m.M_dense_adr = np.full((nlookup, nlookup), -1, dtype=np.int32)
+  if nlookup:
+    m.M_dense_adr[m.M_hinit_i, mjm.M_colind] = np.arange(mjm.nC, dtype=np.int32)
 
   # Precompute per-block gather indices for the dense-block densify (tile_load_indexed). For each
   # dense block and flat slot (row, col), store the CSR address of M[max(i,j), min(i,j)], or nC
@@ -1910,8 +1902,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     dofs = starts[:, None] + np.arange(sz)[None, :]  # (nblock, sz) global dof per block row
     gi = dofs[:, :, None]  # (nblock, sz, 1)
     gj = dofs[:, None, :]  # (nblock, 1, sz)
-    elemid = M_elemid[np.maximum(gi, gj), np.minimum(gi, gj)]  # (nblock, sz, sz), -1 if absent
-    elemid = np.where(elemid >= 0, elemid, mjm.nC)
+    # In a tree-sparse row, ancestor j is at offset M_rownnz[j] - 1.
+    # Clamp to the diagonal before checking membership for unrelated DOFs.
+    row, col = np.maximum(gi, gj), np.minimum(gi, gj)
+    adr = mjm.M_rowadr[row] + np.minimum(mjm.M_rownnz[row], mjm.M_rownnz[col]) - 1
+    elemid = np.where(mjm.M_colind[adr] == col, adr, mjm.nC)
     tile.elemid = wp.array(elemid.reshape(-1).astype(np.int32), dtype=int)
 
   # indices for sparse qD_fullm (used in RNE derivatives)
@@ -2182,7 +2177,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # Static internal Newton H permutation (rigid-last RCM, gated on tile GEMMs) and M tile pattern.
   tile = _sparse_cholesky_tile_size(mjm)
-  h_perm, h_invperm, has_h_perm = _compute_h_perm(mjm, m, M_hinit_i, tile=tile)
+  h_perm, h_invperm, has_h_perm = _compute_h_perm(mjm, m, m.M_hinit_i, tile=tile)
   ntiles = max(1, (m.nv_pad + tile - 1) // tile)
   M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
   M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
@@ -2403,6 +2398,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nv_tile_word": m.M_tile_colmask.shape[1],
       "nqD_fullm": len(m.qD_fullm_i),
       "nv_plus_1": len(m.M_mulm_rowadr),
+      "nMlookup": nlookup,
       "nM_mulm": len(m.M_mulm_entry),
       "nefm_3dof": len(m.efm_L_dofid),
       "nefm_bt_adr": len(m.efm_BT_adr),

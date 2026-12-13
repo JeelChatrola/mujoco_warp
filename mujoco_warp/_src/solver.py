@@ -4227,7 +4227,7 @@ def _update_gradient_init_h_sparse(
     # Model:
     nv: int,
     dof_treeid: wp.array[int],
-    M_elemid: wp.array2d[int],
+    M_dense_adr: wp.array2d[int],
     h_invperm: wp.array[int],
     # Data in:
     nf_in: wp.array[int],
@@ -4298,9 +4298,9 @@ def _update_gradient_init_h_sparse(
           if wp.static(READ_M):
             # sparse M is stored in the lower triangle; permuted order may flip dof_r and dof_c
             if wp.static(PERMUTED):
-              elemid = M_elemid[wp.max(dof_r, dof_c), wp.min(dof_r, dof_c)]
+              elemid = M_dense_adr[wp.max(dof_r, dof_c), wp.min(dof_r, dof_c)]
             else:
-              elemid = M_elemid[dof_c, dof_r]
+              elemid = M_dense_adr[dof_c, dof_r]
             if elemid >= 0:
               h = M_in[worldid, elemid]
           # a DOF friction row (J = e_dof) has no JTDAJ block: it adds D to the diagonal while
@@ -4318,7 +4318,7 @@ def _update_gradient_init_h_sparse(
 
 @cache_kernel
 def _scatter_m_h_sparse(enable_sleep: bool = False, permuted: bool = False):
-  """Scatters sparse CSR M entries into the upper triangle of ctx.h (no M_elemid scan)."""
+  """Scatters sparse CSR M entries into the upper triangle of ctx.h (no M_dense_adr scan)."""
   ENABLE_SLEEP = enable_sleep
   PERMUTED = permuted
 
@@ -7232,7 +7232,7 @@ def eff_solve_newton(
     inputs=[
       m.nv,
       m.dof_treeid,
-      m.M_elemid,
+      m.M_dense_adr,
       m.h_invperm,
       d.nf,
       d.qH,
@@ -8018,7 +8018,7 @@ def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
       inputs=[
         m.nv,
         m.dof_treeid,
-        m.M_elemid,
+        m.M_dense_adr,
         m.h_invperm,
         d.nf,
         m_mat,
