@@ -1724,7 +1724,6 @@ class Model:
     actuator_ctrlspec: input specification bitmask           (nactuator,)
     actuator_actadr: first activation address; -1: stateless (nactuator,)
     actuator_actnum: number of activation variables          (nactuator,)
-    actuator_moment_range: moment row offset and capacity      (nactuator, 2)
     actuator_trnid: transmission id: joint, tendon, site     (nactuator, 2)
     actuator_cranklength: crank length for slider-crank      (*, nactuator)
     actuator_dynprm: dynamics parameters                     (*, nactuator, mjNDYN)
@@ -1927,6 +1926,7 @@ class Model:
                     index into wrap_geom_adr
     max_wrap_chain: maximum number of geoms in a chain
     wrap_pulley_scale: pulley scaling                        (nwrap,)
+    actuator_moment_range: moment row offset and capacity      (nactuator, 2)
     actuator_trntype_body_adr: body transmission actuator indices grouped by body
     body_trnrange: first index in actuator_trntype_body_adr and count for each body
     max_body_trn: maximum number of body transmissions on a single body
@@ -2409,7 +2409,6 @@ class Model:
   actuator_ctrlspec: array("nactuator", int)
   actuator_actadr: array("nactuator", int)
   actuator_actnum: array("nactuator", int)
-  actuator_moment_range: array("nactuator", wp.vec2i)
   actuator_trnid: array("nactuator", wp.vec2i)
   actuator_cranklength: array("*", "nactuator", float)
   actuator_dynprm: array("*", "nactuator", vec10)
@@ -2605,6 +2604,7 @@ class Model:
   wrap_chain_adr: array("nwrap_chain", int)
   max_wrap_chain: int
   wrap_pulley_scale: array("nwrap", float)
+  actuator_moment_range: array("nactuator", wp.vec2i)
   actuator_trntype_body_adr: array("nacttrnbody", int)
   body_trnrange: array("nbody", wp.vec2i)
   max_body_trn: int
