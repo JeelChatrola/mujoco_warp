@@ -3286,6 +3286,47 @@ class IOTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "ls_parallel_min_step was removed in MuJoCo Warp 3.9.1"):
       override_model(m, {"opt.ls_parallel_min_step": 0.01})
 
+  @parameterized.product(jacobian=("dense", "sparse"), cone=("pyramidal", "elliptic"), nworld=(1, 2, 1025))
+  def test_put_data_independent_worlds(self, jacobian, cone, nworld):
+    """Check contact packing and unaliased world rows across small and large uploads."""
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option jacobian="{jacobian}" cone="{cone}"/>
+        <default><geom condim="4" gap=".02"/></default>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="-.3 0 .09"><freejoint/><geom size=".1"/></body>
+          <body pos=".3 0 .11"><freejoint/><geom size=".1"/></body>
+        </worldbody>
+      </mujoco>
+    """)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    self.assertEqual(mjd.ncon, 2)
+    self.assertIn(-1, mjd.contact.efc_address)
+    active = mjd.ncon * nworld
+    # A single shared contact buffer with three unused slots at the end.
+    d = mjwarp.put_data(mjm, mjd, nworld=nworld, naconmax=active + 3, njmax=32)
+    np.testing.assert_array_equal(d.contact.worldid.numpy()[:active], np.repeat(np.arange(nworld), mjd.ncon))
+    np.testing.assert_array_equal(d.contact.worldid.numpy()[active:], 0)
+    np.testing.assert_array_equal(d.contact.type.numpy()[active:], 1)
+    np.testing.assert_array_equal(d.contact.frame.numpy()[active:], 0)
+    np.testing.assert_array_equal(d.contact.efc_address.numpy()[active:], -1)
+
+    address = np.full((mjd.ncon, d.contact.efc_address.shape[1]), -1)
+    address[mjd.contact.efc_address >= 0, : mjd.nefc] = np.arange(mjd.nefc)
+    np.testing.assert_array_equal(d.contact.efc_address.numpy()[:active], np.tile(address, (nworld, 1)))
+    frame = mjd.contact.frame.astype(np.float32).reshape(-1, 3, 3)
+    np.testing.assert_array_equal(d.contact.frame.numpy()[:active], np.tile(frame, (nworld, 1, 1)))
+    for field in (d.qpos, d.geom_xquat, d.efc.D, d.efc.J, d.efc.J_colind, d.qLD, d.dof_island):
+      value = field.numpy()
+      np.testing.assert_array_equal(value, np.broadcast_to(value[0], value.shape))
+
+    d.qpos[:1].fill_(42.0)
+    np.testing.assert_array_equal(d.qpos.numpy()[0], 42)
+    np.testing.assert_array_equal(d.qpos.numpy()[1:], np.tile(mjd.qpos.astype(np.float32), (nworld - 1, 1)))
+    self.assertNotEqual(mjd.qpos[0], 42)
+
   def test_put_data_contact_batching(self):
     """Tests that contacts are batched correctly (tiled, not repeated) across worlds."""
     nworld = 2
