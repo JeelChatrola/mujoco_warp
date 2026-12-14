@@ -50,6 +50,23 @@ The actuator lists avoid scanning every motor for every target. At 8,192 joints,
 
 [The driver](measure_drives.py) captures each function separately. It times seven trials of twelve replays with CUDA events after warmup and a state reset. A separate validation run hashes the XML and initial state, then checks finite values, overflow and the selected output arrays across twelve launches. All 30 output digests matched between builds on this hardware. Nondeterministic execution can differ on other inputs or schedules.
 
+## Follow-up on spatial tendon offsets
+
+The [new run at bb005f78](https://github.com/JeelChatrola/mujoco_warp/tree/bb005f782d0e9dfef7c2a4f11efedc9baafe060b) uses the same upstream commit, models, controls and driver. On four worlds with 8,192 tendon targets each, the fork now takes **0.285 ms per step**. The [raw measurements](drives_wrap.csv) include all 30 comparisons. Every input and selected output digest matched upstream. The previous section records the earlier snapshot separately.
+
+| Targets per world | Worlds | Upstream ms | Fork ms | Full-step speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 1,024 | 0.154 | 0.128 | 1.21× |
+| 128 | 256 | 0.329 | 0.201 | 1.64× |
+| 1,024 | 16 | 0.765 | 0.140 | 5.46× |
+| 4,096 | 4 | 2.499 | 0.197 | 12.72× |
+| 8,192 | 4 | 5.032 | 0.285 | 17.64× |
+
+Computing path addresses took 308 µs in a separate 592 µs profile of the 8,192-target step before the change. One thread walked all tendons in each world. In this benchmark every path contains only sites, so its offset and count already exist in the model. The same shortcut works with pulleys.
+
+Mixed paths can have a different number of wrap points in each world. For these, the GPU uses one block per long row, or a global scan followed by subtracting each world's start for very long rows. The latter dispatch limits the extra offset array to 4 MiB and checks the range of 32-bit prefixes. Short rows and CPU execution retain the scalar scan. [Regression tests](../mujoco_warp/_src/smooth_test.py) cover both sides of the launch thresholds, fixed tendons, pulleys, a sphere and changing geometry. CUDA memcheck and initcheck reported zero errors on the eight selected wrap tests in both Warp 1.15 and 1.20.
+
+
 ## Reproduce
 
 Run the setup and asset commands in [the original report](SCALING.md) through the command that downloads the G1 and hand assets. Keep `out` set and use a fresh process for each robot. The isolated comparison uses the two fork snapshots. The drive test uses upstream and the later snapshot.
@@ -60,6 +77,10 @@ git archive 1fd315c68dd0e86454ec7f1dcb8f1d3c5f676529 | tar -x -C "$out/before"
 git archive 5050df183032f38c8cc66b03cf5a797f27cfabd9 | tar -x -C "$out/after"
 unset PYTHONPATH
 uv run --no-sync python research/measure_drives.py "$out/base" "$out/after" > "$out/drives.csv"
+
+mkdir -p "$out/wrap"
+git archive bb005f782d0e9dfef7c2a4f11efedc9baafe060b | tar -x -C "$out/wrap"
+uv run --no-sync python research/measure_drives.py "$out/base" "$out/wrap" > "$out/drives_wrap.csv"
 
 for rev in before after; do
   export PYTHONPATH="$out/$rev"
